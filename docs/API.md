@@ -859,10 +859,12 @@ another alias, a bot's name, a blocked name or a name reserved for someone else.
 holds at most `CHATAPP_USERNAME_ALIAS_LIMIT` (default 3); an account with the operator's badge
 (§ Operator statements) any number. All authenticated, rate limited like `PUT /v1/account/username`.
 
-- `GET /v1/account/aliases` → `{ "aliases": [{ "alias", "created_at", "link_handle": uuid | null }], "limit": 3 | null }`.
-- `POST /v1/account/aliases` `{ "alias": "myapp" }` → `{ "alias", "created_at" }` (idempotent for an
-  alias the account already has). `400` invalid, `409` with `"reason": "username_taken"` or
-  `"reason": "alias_limit"` (+ `"limit"`).
+- `GET /v1/account/aliases` → `{ "aliases": [{ "alias", "name": string | null, "created_at", "link_handle": uuid | null }], "limit": 3 | null }`.
+- `POST /v1/account/aliases` `{ "alias": "myapp", "name"?: "Ana from MyApp" }` → `{ "alias", "name", "created_at" }`
+  (idempotent for an alias the account already has; a `name` in the request then replaces its
+  name). `400` invalid, `409` with `"reason": "username_taken"` or `"reason": "alias_limit"` (+ `"limit"`).
+- `PUT /v1/account/aliases/{alias}` `{ "name": "…" | null }` → `{ "alias", "name" }`: sets, changes or
+  (null / empty) removes the alias' display name. `404` when the alias is not the account's.
 - `DELETE /v1/account/aliases/{alias}` → 204. The name stays reserved for the account like a
   released username (`CHATAPP_USERNAME_RESERVATION_DAYS`).
 - `PUT /v1/account/aliases/{alias}/link` `{ "encrypted_username": b64 }` → `{ "handle": uuid }`: the
@@ -874,12 +876,25 @@ holds at most `CHATAPP_USERNAME_ALIAS_LIMIT` (default 3); an account with the op
 and identity key are the account's, so aliases are not separate or unlinkable identities.
 Older apps ignore `via_alias` and simply find the account.
 
+**Display name of an alias** (migration 0025). Optional, at most 64 characters, stored cleaned
+(no control or invisible formatting characters, white space runs as one space). It is public
+like the alias: the directory entry of a lookup through the alias carries it as `"alias_name"`.
+The app that looked up keeps alias and name on the contact (`Contact.found_alias`,
+`found_alias_name`, also in its vault record) and names the person by them: `display_name` is
+the user's own name for the contact, else the alias' name, else the profile name, else `@alias`,
+else the number. A later lookup by number or main username does not undo that; a lookup through
+another alias replaces it.
+
 **Found through an alias.** The server does not tell the account which name a stranger looked
 up. The stranger's app does, inside the encrypted message: after a lookup that answered with
 `via_alias`, its data messages to that account carry `DataMessage.via_alias` until the account
-answers. The receiving app shows it ("found you through @alias", `Contact.via_alias` /
-`Conversation.via_alias`) only when the name is one of its own aliases. Core commands:
-`list_aliases`, `add_alias`, `remove_alias`, `get_alias_link` (error code `alias_limit`).
+answers (a message of theirs counts as the answer only after one of ours carried the alias).
+The receiving app shows it ("found you through @alias", `Contact.via_alias` /
+`Conversation.via_alias`, with its own name for the alias in `via_alias_name`) only when the
+name is one of its own aliases, on message requests and on accepted conversations alike; a
+later message through another alias replaces it. Core commands: `list_aliases`, `add_alias`
+(`{alias, name?}`), `set_alias_name` (`{alias, name}`), `remove_alias`, `get_alias_link` (error
+code `alias_limit`).
 
 ## 16. Voice calls
 
