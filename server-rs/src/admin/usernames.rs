@@ -184,6 +184,13 @@ pub async fn block(State(st): State<AppState>, body: Body) -> ApiResult {
             sqlx::query("DELETE FROM username_reservations WHERE username = ?").bind(username).execute(&mut *tx).await?;
         }
         released = found.len();
+        // Aliases are names like any other: the matching ones go too.
+        let aliases = sqlx::query("SELECT alias FROM username_aliases WHERE alias LIKE ? FOR UPDATE").bind(pattern.like()).fetch_all(&mut *tx).await?;
+        for alias in aliases.iter().map(|r| r.string("alias")).filter(|a| pattern.matches(a)) {
+            sqlx::query("DELETE FROM username_aliases WHERE alias = ?").bind(&alias).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM username_reservations WHERE username = ?").bind(&alias).execute(&mut *tx).await?;
+            released += 1;
+        }
     }
     tx.commit().await?;
     // Counts only: which names an operator blocks says nothing about users, but the log is

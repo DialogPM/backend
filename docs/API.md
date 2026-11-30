@@ -851,6 +851,36 @@ docs/ADMIN-API.md), `400` when invalid.
 as the number lookup. Every directory entry and `GET /v1/account` now include
 `"username": "..." | null`.
 
+### Aliases
+
+More names that lead to the same account (one per product the owner gives support for, say).
+An alias obeys the rules of a username and shares its namespace: it never equals a username,
+another alias, a bot's name, a blocked name or a name reserved for someone else. An account
+holds at most `CHATAPP_USERNAME_ALIAS_LIMIT` (default 3); an account with the operator's badge
+(§ Operator statements) any number. All authenticated, rate limited like `PUT /v1/account/username`.
+
+- `GET /v1/account/aliases` → `{ "aliases": [{ "alias", "created_at", "link_handle": uuid | null }], "limit": 3 | null }`.
+- `POST /v1/account/aliases` `{ "alias": "myapp" }` → `{ "alias", "created_at" }` (idempotent for an
+  alias the account already has). `400` invalid, `409` with `"reason": "username_taken"` or
+  `"reason": "alias_limit"` (+ `"limit"`).
+- `DELETE /v1/account/aliases/{alias}` → 204. The name stays reserved for the account like a
+  released username (`CHATAPP_USERNAME_RESERVATION_DAYS`).
+- `PUT /v1/account/aliases/{alias}/link` `{ "encrypted_username": b64 }` → `{ "handle": uuid }`: the
+  alias' own link, same scheme as the username link; `GET /v1/username/link/{handle}` resolves
+  both kinds.
+
+`GET /v1/directory/username/{name}` also resolves aliases. The entry then has
+`"username": <the alias>` (not the account's username) and `"via_alias": <the alias>`; number
+and identity key are the account's, so aliases are not separate or unlinkable identities.
+Older apps ignore `via_alias` and simply find the account.
+
+**Found through an alias.** The server does not tell the account which name a stranger looked
+up. The stranger's app does, inside the encrypted message: after a lookup that answered with
+`via_alias`, its data messages to that account carry `DataMessage.via_alias` until the account
+answers. The receiving app shows it ("found you through @alias", `Contact.via_alias` /
+`Conversation.via_alias`) only when the name is one of its own aliases. Core commands:
+`list_aliases`, `add_alias`, `remove_alias`, `get_alias_link` (error code `alias_limit`).
+
 ## 16. Voice calls
 
 Media is WebRTC between the devices (DTLS-SRTP). Signaling uses the normal encrypted message

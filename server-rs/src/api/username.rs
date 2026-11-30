@@ -7,10 +7,10 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::{MySql, Transaction};
 
-use super::directory::write_directory_entry;
+use super::directory::{directory_entry, write_directory_entry};
 use super::{no_content, reply};
 use crate::auth::Principal;
-use crate::db::is_duplicate_key;
+use crate::db::{is_duplicate_key, RowExt};
 use crate::error::{bad_request, conflict, not_found, unauthorized, ApiResult};
 use crate::ids;
 use crate::state::AppState;
@@ -133,6 +133,10 @@ pub async fn set_username(State(st): State<AppState>, p: Principal, body: Body) 
         if super::bots::username_is_bot(&mut tx, v).await? {
             return Err(conflict("this username is taken"));
         }
+        // An alias, of this account or of another one (locking read: see add_alias).
+        if alias_owner(&mut tx, v).await?.is_some() {
+            return Err(conflict("this username is taken"));
+        }
     }
     reserve_released_username(&st, &mut tx, &p.account).await?;
     match sqlx::query!("UPDATE accounts SET username = ? WHERE id = ?", &value, &p.account)
@@ -171,7 +175,26 @@ pub async fn directory_username(
     if !ok {
         return Err(not_found("unknown account"));
     }
-    write_directory_entry(&st, "username", &u).await
+    match write_directory_entry(&st, "username", &u).await {
+        // Nobody's username: maybe an alias. The entry then names the alias in place of the
+        // account's username (`via_alias` tells apps it is one), so whoever looked up an
+        // alias is not handed the main name with it. That is a courtesy, not secrecy: the
+        // entry is the same account, with the same number and identity key.
+        Err(e) if e.status == StatusCode::NOT_FOUND => {
+            let owner = sqlx::query("SELECT account_id FROM username_aliases WHERE alias = ?")
+                .bind(&u)
+                .fetch_optional(&st.db)
+                .await?;
+            let Some(owner) = owner else {
+                return Err(e);
+            };
+            let mut entry = directory_entry(&st, "id", &owner.string("account_id")).await?;
+            entry["username"] = json!(u);
+            entry["via_alias"] = json!(u);
+            Ok(reply(StatusCode::OK, entry))
+        }
+        r => r,
+    }
 }
 
 #[derive(Deserialize)]
@@ -254,13 +277,246 @@ pub async fn resolve_username_link(
     let row = sqlx::query!("SELECT encrypted_username FROM username_links WHERE handle = ?", &handle)
         .fetch_optional(&st.db)
         .await?;
-    match row {
-        Some(r) => Ok(reply(
+    if let Some(r) = row {
+        return Ok(reply(
             StatusCode::OK,
             json!({ "encrypted_username": b64::encode(&r.encrypted_username) }),
-        )),
+        ));
+    }
+    // The link of an alias: same reply, the app cannot tell (and need not).
+    let row = sqlx::query("SELECT encrypted_alias FROM username_aliases WHERE link_handle = ?")
+        .bind(&handle)
+        .fetch_optional(&st.db)
+        .await?;
+    match row.and_then(|r| r.opt_bytes("encrypted_alias")) {
+        Some(blob) => Ok(reply(StatusCode::OK, json!({ "encrypted_username": b64::encode(&blob) }))),
         None => Err(not_found("unknown username link")),
     }
+}
+
+// --- aliases ---------------------------------------------------------------------------
+//
+// More names that lead to the same account (migration 0024). An alias obeys the rules of a
+// username and shares its namespace: it is never equal to a username, another alias, a
+// bot's name, a blocked name or a name still reserved for someone else. An account holds at
+// most `username_alias_limit` of them; official accounts (the operator's badge) any number.
+// A removed alias stays reserved for its account like a released username.
+
+#[derive(Deserialize)]
+struct AliasRequest {
+    #[serde(default)]
+    alias: String,
+}
+
+/// The account that holds `name` as an alias. A locking read: together with the locking
+/// read of `accounts.username` in `add_alias`, a username and an alias being set to the same
+/// name at the same moment cannot both go through (one of the two transactions fails).
+pub(crate) async fn alias_owner(tx: &mut Transaction<'_, MySql>, name: &str) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query("SELECT account_id FROM username_aliases WHERE alias = ? FOR UPDATE")
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?
+        .map(|r| r.string("account_id")))
+}
+
+/// Keeps the aliases of `account` reserved for it (its deletion is about to remove them).
+pub(crate) async fn reserve_released_aliases(
+    st: &AppState,
+    tx: &mut Transaction<'_, MySql>,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    if st.cfg.username_reservation_days == 0 {
+        return Ok(());
+    }
+    let expires_at = crate::now_millis() + st.cfg.username_reservation_days * 86_400_000;
+    sqlx::query(
+        "INSERT INTO username_reservations (username, account_id, expires_at)
+         SELECT alias, account_id, ? FROM username_aliases WHERE account_id = ?
+         ON DUPLICATE KEY UPDATE account_id = VALUES(account_id), expires_at = VALUES(expires_at)",
+    )
+    .bind(expires_at)
+    .bind(account)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// How many aliases `account` may hold; None: any number (an official account).
+async fn alias_limit(st: &AppState, tx: &mut Transaction<'_, MySql>, account: &str) -> Result<Option<i64>, sqlx::Error> {
+    let official = sqlx::query("SELECT 1 FROM operator_badges WHERE account_id = ?")
+        .bind(account)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some();
+    Ok(if official { None } else { Some(st.cfg.username_alias_limit) })
+}
+
+/// GET /v1/account/aliases -> {"aliases": [{"alias", "created_at", "link_handle"}], "limit": n | null}
+pub async fn list_aliases(State(st): State<AppState>, p: Principal) -> ApiResult {
+    let mut tx = st.db.begin().await?;
+    let rows = sqlx::query("SELECT alias, created_at, link_handle FROM username_aliases WHERE account_id = ? ORDER BY created_at, alias")
+        .bind(&p.account)
+        .fetch_all(&mut *tx)
+        .await?;
+    let limit = alias_limit(&st, &mut tx, &p.account).await?;
+    let aliases: Vec<_> = rows
+        .iter()
+        .map(|r| json!({"alias": r.string("alias"), "created_at": r.i64("created_at"), "link_handle": r.opt_string("link_handle")}))
+        .collect();
+    Ok(reply(StatusCode::OK, json!({ "aliases": aliases, "limit": limit })))
+}
+
+/// POST /v1/account/aliases {"alias": "name"} -> {"alias", "created_at"}
+pub async fn add_alias(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
+    st.rate_limit(
+        &format!("username:acct:{}", p.account),
+        st.limits.directory_number,
+    )?;
+    let req: AliasRequest = parse_json(body, MAX_JSON_BODY).await?;
+    let (alias, ok) = normalize_username(&req.alias);
+    if !ok {
+        return Err(bad_request(
+            "an alias must be 3-32 characters: letters, digits, _ or ., starting with a letter",
+        ));
+    }
+    if !discriminator_ok(&alias) {
+        return Err(bad_request(
+            "the number after the last . must have 2-9 digits, not all zeros, and no leading zero unless it has 2 digits",
+        ));
+    }
+    let taken = || conflict("this username is taken").with("reason", "username_taken");
+    let mut tx = st.db.begin().await?;
+    // The account row is the lock that orders this account's alias changes (the count below).
+    if sqlx::query("SELECT id FROM accounts WHERE id = ? FOR UPDATE").bind(&p.account).fetch_optional(&mut *tx).await?.is_none() {
+        return Err(unauthorized("account not found"));
+    }
+    match alias_owner(&mut tx, &alias).await? {
+        Some(owner) if owner == p.account => {
+            let row = sqlx::query("SELECT created_at FROM username_aliases WHERE alias = ?").bind(&alias).fetch_one(&mut *tx).await?;
+            return Ok(reply(StatusCode::OK, json!({"alias": alias, "created_at": row.i64("created_at")})));
+        }
+        Some(_) => return Err(taken()),
+        None => {}
+    }
+    if let Some(limit) = alias_limit(&st, &mut tx, &p.account).await? {
+        let count = sqlx::query("SELECT COUNT(*) AS v FROM username_aliases WHERE account_id = ?")
+            .bind(&p.account)
+            .fetch_one(&mut *tx)
+            .await?
+            .i64("v");
+        if count >= limit {
+            return Err(conflict(format!("an account can have at most {limit} aliases"))
+                .with("reason", "alias_limit")
+                .with("limit", limit));
+        }
+    }
+    if crate::admin::usernames::is_blocked(&mut tx, &alias).await? {
+        return Err(conflict("this username is not available").with("reason", "username_taken"));
+    }
+    let reserved = sqlx::query("SELECT account_id FROM username_reservations WHERE username = ? AND expires_at >= ?")
+        .bind(&alias)
+        .bind(crate::now_millis())
+        .fetch_optional(&mut *tx)
+        .await?;
+    if reserved.is_some_and(|r| r.string("account_id") != p.account) {
+        return Err(taken());
+    }
+    if super::bots::username_is_bot(&mut tx, &alias).await? {
+        return Err(taken());
+    }
+    // Someone's username, this account's included (locking read, see alias_owner).
+    if sqlx::query("SELECT id FROM accounts WHERE username = ? FOR UPDATE").bind(&alias).fetch_optional(&mut *tx).await?.is_some() {
+        return Err(taken());
+    }
+    let now = crate::now_millis();
+    match sqlx::query("INSERT INTO username_aliases (alias, account_id, created_at) VALUES (?, ?, ?)")
+        .bind(&alias)
+        .bind(&p.account)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+    {
+        Err(e) if is_duplicate_key(&e) => return Err(taken()),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    // Our own (or an expired) reservation of the name is used up.
+    sqlx::query("DELETE FROM username_reservations WHERE username = ?").bind(&alias).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(reply(StatusCode::OK, json!({"alias": alias, "created_at": now})))
+}
+
+/// DELETE /v1/account/aliases/{alias}
+pub async fn delete_alias(State(st): State<AppState>, p: Principal, Path(alias): Path<String>) -> ApiResult {
+    st.rate_limit(
+        &format!("username:acct:{}", p.account),
+        st.limits.directory_number,
+    )?;
+    let (alias, ok) = normalize_username(&alias);
+    if !ok {
+        return Err(not_found("unknown alias"));
+    }
+    let mut tx = st.db.begin().await?;
+    let done = sqlx::query("DELETE FROM username_aliases WHERE alias = ? AND account_id = ?")
+        .bind(&alias)
+        .bind(&p.account)
+        .execute(&mut *tx)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(not_found("unknown alias"));
+    }
+    // Still this account's for a while: an alias already printed somewhere cannot be taken
+    // over by someone else the moment it is removed.
+    if st.cfg.username_reservation_days > 0 {
+        let expires_at = crate::now_millis() + st.cfg.username_reservation_days * 86_400_000;
+        sqlx::query(
+            "INSERT INTO username_reservations (username, account_id, expires_at) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE account_id = VALUES(account_id), expires_at = VALUES(expires_at)",
+        )
+        .bind(&alias)
+        .bind(&p.account)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(no_content())
+}
+
+/// PUT /v1/account/aliases/{alias}/link {"encrypted_username": b64} -> {"handle": uuid}
+///
+/// The shareable link of one alias: like `put_username_link`, with the alias as the name.
+/// Asking again replaces the handle, so links shared before stop working.
+pub async fn put_alias_link(
+    State(st): State<AppState>,
+    p: Principal,
+    Path(alias): Path<String>,
+    body: Body,
+) -> ApiResult {
+    st.rate_limit(
+        &format!("username:acct:{}", p.account),
+        st.limits.directory_number,
+    )?;
+    let req: UsernameLinkRequest = parse_json(body, MAX_JSON_BODY).await?;
+    if req.encrypted_username.len() < 28 || req.encrypted_username.len() > MAX_ENCRYPTED_USERNAME {
+        return Err(bad_request("encrypted_username has an invalid size"));
+    }
+    let (alias, ok) = normalize_username(&alias);
+    if !ok {
+        return Err(not_found("unknown alias"));
+    }
+    let handle = ids::new_uuid();
+    let done = sqlx::query("UPDATE username_aliases SET link_handle = ?, encrypted_alias = ? WHERE alias = ? AND account_id = ?")
+        .bind(&handle)
+        .bind(&req.encrypted_username)
+        .bind(&alias)
+        .bind(&p.account)
+        .execute(&st.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(not_found("unknown alias"));
+    }
+    Ok(reply(StatusCode::OK, json!({ "handle": handle })))
 }
 
 #[cfg(test)]

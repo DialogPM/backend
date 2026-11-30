@@ -34,6 +34,11 @@ const RAW_URL_LENIENT: GeneralPurpose = GeneralPurpose::new(
 
 /// Replies with the directory entry of the account whose `column` equals `value`.
 pub(crate) async fn write_directory_entry(st: &AppState, column: &str, value: &str) -> ApiResult {
+    Ok(reply(StatusCode::OK, directory_entry(st, column, value).await?))
+}
+
+/// The directory entry of the account whose `column` equals `value` (404 when there is none).
+pub(crate) async fn directory_entry(st: &AppState, column: &str, value: &str) -> Result<serde_json::Value, crate::error::ApiError> {
     let row = sqlx::query(&format!(
         "SELECT id, number, identity_key, username FROM accounts WHERE {column} = ?"
     ))
@@ -55,7 +60,7 @@ pub(crate) async fn write_directory_entry(st: &AppState, column: &str, value: &s
     if let Some(badge) = badge {
         entry["badge"] = badge;
     }
-    Ok(reply(StatusCode::OK, entry))
+    Ok(entry)
 }
 
 pub async fn by_number(

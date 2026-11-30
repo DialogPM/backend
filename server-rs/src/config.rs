@@ -40,6 +40,8 @@ pub struct Config {
     pub registration_pow_bits: i64,
     /// How long a released username stays reserved for its previous owner.
     pub username_reservation_days: i64,
+    /// Username aliases an account may hold; accounts with the operator's badge have no limit.
+    pub username_alias_limit: i64,
 
     /// "log", "twilio" or "none".
     pub sms_provider: String,
@@ -113,6 +115,7 @@ impl Default for Config {
             job_interval_seconds: 600,
             registration_pow_bits: 20,
             username_reservation_days: 30,
+            username_alias_limit: 3,
             sms_provider: "log".into(),
             twilio_account_sid: String::new(),
             twilio_auth_token: String::new(),
@@ -249,6 +252,7 @@ impl Config {
             0,
             3650
         );
+        integer!("CHATAPP_USERNAME_ALIAS_LIMIT", c.username_alias_limit, 0, 1000);
         string!("CHATAPP_SMS_PROVIDER", c.sms_provider);
         string!("CHATAPP_TWILIO_ACCOUNT_SID", c.twilio_account_sid);
         string!("CHATAPP_TWILIO_AUTH_TOKEN", c.twilio_auth_token);

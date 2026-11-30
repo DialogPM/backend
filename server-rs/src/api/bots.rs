@@ -284,6 +284,9 @@ async fn username_free(tx: &mut Transaction<'_, MySql>, username: &str) -> Resul
     if crate::admin::usernames::is_blocked(tx, username).await? {
         return Ok(false);
     }
+    if super::username::alias_owner(tx, username).await?.is_some() {
+        return Ok(false);
+    }
     let taken = sqlx::query("SELECT 1 FROM accounts WHERE username = ? UNION ALL SELECT 1 FROM username_reservations WHERE username = ? AND expires_at >= ?")
         .bind(username)
         .bind(username)

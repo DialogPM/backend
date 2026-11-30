@@ -117,6 +117,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         include_str!("../migrations/0022_inactive_accounts.sql"),
     ),
     (23, "0023_device_os.sql", include_str!("../migrations/0023_device_os.sql")),
+    (24, "0024_username_aliases.sql", include_str!("../migrations/0024_username_aliases.sql")),
 ];
 
 /// Parses a go-sql-driver style DSN (`user:pass@tcp(host:port)/db?params`) so existing

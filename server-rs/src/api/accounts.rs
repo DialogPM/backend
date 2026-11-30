@@ -934,6 +934,7 @@ pub(crate) async fn delete_account_data(
     }
     // The username stays reserved for a while so nobody can impersonate the deleted account.
     super::username::reserve_released_username(st, &mut tx, account).await?;
+    super::username::reserve_released_aliases(st, &mut tx, account).await?;
     sqlx::query!("UPDATE account_numbers SET deleted_at = ? WHERE account_id = ?", crate::now_millis(), account)
         .execute(&mut *tx)
         .await?;

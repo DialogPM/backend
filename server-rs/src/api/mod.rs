@@ -116,6 +116,9 @@ pub fn router(st: AppState) -> Router {
                 .delete(username::delete_username_link),
         )
         .route("/v1/username/link/{handle}", get(username::resolve_username_link))
+        .route("/v1/account/aliases", get(username::list_aliases).post(username::add_alias))
+        .route("/v1/account/aliases/{alias}", delete(username::delete_alias))
+        .route("/v1/account/aliases/{alias}/link", put(username::put_alias_link))
         .route(
             "/v1/account/login-approval",
             put(security::set_login_approval),
