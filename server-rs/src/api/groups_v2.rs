@@ -886,6 +886,7 @@ pub async fn send(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
         tx.commit().await?;
         break envs;
     };
+    crate::metrics::group_send(envs.len());
     deliver(&st, &envs, req.online);
     Ok(reply(StatusCode::OK, json!({ "server_timestamp": server_ts })))
 }

@@ -905,6 +905,7 @@ pub async fn group_send(
             Err(SendError::Api(e)) => return Err(e),
         }
     };
+    crate::metrics::group_send(envs.len());
     deliver(&st, &envs, req.online);
     Ok(reply(
         StatusCode::OK,

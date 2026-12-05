@@ -122,8 +122,60 @@ pub const ATTACHMENTS_UPLOADED: &str = "attachments_uploaded";
 pub const CALLS_STARTED: &str = "calls_started";
 /// Accounts that connected at least once that day.
 pub const ACTIVE_ACCOUNTS: &str = "active_accounts";
-pub const DAILY_METRICS: [&str; 6] =
-    [REGISTRATIONS, NEW_DEVICES, ENVELOPES_SENT, ATTACHMENTS_UPLOADED, CALLS_STARTED, ACTIVE_ACCOUNTS];
+/// Call sessions: an account starting or accepting a call, or joining a group call (it asks
+/// for the call servers then, `GET /v1/calls/ice`).
+pub const CALL_SESSIONS: &str = "call_sessions";
+/// Distinct accounts with a call session that day. Which accounts is never written anywhere.
+pub const CALL_ACCOUNTS: &str = "call_accounts";
+/// The most call sessions a single account had that day (which account is not kept).
+pub const CALL_SESSIONS_TOP: &str = "call_sessions_top";
+/// Group sends (`POST /v1/groups/{id}/messages`, both group kinds): one per request, whatever
+/// it carries (a message, a reaction, a receipt, a typing notice). Which group is not kept.
+pub const GROUP_SENDS: &str = "group_sends";
+/// The envelopes of those sends (one per recipient device), a part of `envelopes_sent`.
+pub const GROUP_ENVELOPES: &str = "group_envelopes";
+/// Bytes of the attachments uploaded that day (encrypted and padded, as stored).
+pub const ATTACHMENT_BYTES: &str = "attachment_bytes";
+/// The most devices connected at the same time that day.
+pub const CONNECTIONS_PEAK: &str = "connections_peak";
+pub const DAILY_METRICS: [&str; 13] = [
+    REGISTRATIONS,
+    NEW_DEVICES,
+    ENVELOPES_SENT,
+    ATTACHMENTS_UPLOADED,
+    CALLS_STARTED,
+    ACTIVE_ACCOUNTS,
+    CALL_SESSIONS,
+    CALL_ACCOUNTS,
+    CALL_SESSIONS_TOP,
+    GROUP_SENDS,
+    GROUP_ENVELOPES,
+    ATTACHMENT_BYTES,
+    CONNECTIONS_PEAK,
+];
+
+/// Devices connected now (set by the socket hub at every connect and disconnect).
+static CONNECTIONS: AtomicI64 = AtomicI64::new(0);
+
+/// The hub reports how many devices are connected: kept as today's peak when it is one.
+pub fn connections(n: usize) {
+    let n = n as i64;
+    CONNECTIONS.store(n, Ordering::Relaxed);
+    connections_at(&mut PENDING_MAX.lock().unwrap(), crate::now_millis().div_euclid(DAY_MS), n);
+}
+
+fn connections_at(max: &mut BTreeMap<(i64, &'static str), i64>, day: i64, n: i64) {
+    if n > 0 {
+        let peak = max.entry((day, CONNECTIONS_PEAK)).or_default();
+        *peak = (*peak).max(n);
+    }
+}
+
+/// One group send of `envelopes` envelopes.
+pub fn group_send(envelopes: usize) {
+    bump(GROUP_SENDS, 1);
+    bump(GROUP_ENVELOPES, envelopes as i64);
+}
 
 /// Per-country totals in daily_stats: metric `<prefix><CC>` (e.g. `active:RO`).
 pub const COUNTRY_ACTIVE: &str = "active:";
@@ -137,6 +189,70 @@ static PENDING_COUNTRIES: Mutex<BTreeMap<(i64, &'static str, [u8; 2]), i64>> = M
 pub fn bump_country(prefix: &'static str, country: [u8; 2]) {
     let day = crate::now_millis().div_euclid(DAY_MS);
     *PENDING_COUNTRIES.lock().unwrap().entry((day, prefix, country)).or_default() += 1;
+}
+
+/// Per-country totals by system in daily_stats: metric `sys:<CC>:<system>` (e.g.
+/// `sys:RO:android`), the accounts active that day by the country and the system of the device
+/// they first connected with.
+pub const COUNTRY_SYSTEM: &str = "sys:";
+/// The systems, as the admin statistics name them (`GET /v1/admin/platforms`).
+pub const SYSTEMS: [&str; 7] = ["android", "ios", "windows", "macos", "linux", "desktop", "other"];
+
+/// The system of a device from its `platform` and, for a desktop, its `os`.
+pub fn system_of(platform: &str, os: Option<&str>) -> &'static str {
+    match (platform, os) {
+        ("android", _) => "android",
+        ("ios", _) => "ios",
+        ("desktop", Some("windows")) => "windows",
+        ("desktop", Some("macos")) => "macos",
+        ("desktop", Some("linux")) => "linux",
+        ("desktop", _) => "desktop",
+        _ => "other",
+    }
+}
+
+/// Increments of the country-by-system totals not yet written: (day, country, system) -> count.
+static PENDING_SYSTEMS: Mutex<BTreeMap<(i64, [u8; 2], &'static str), i64>> = Mutex::new(BTreeMap::new());
+
+/// Counts one active account of `country` on `system` today. Only the total is kept.
+pub fn bump_country_system(country: [u8; 2], system: &'static str) {
+    let day = crate::now_millis().div_euclid(DAY_MS);
+    *PENDING_SYSTEMS.lock().unwrap().entry((day, country, system)).or_default() += 1;
+}
+
+/// Today's call sessions per account, in memory only: (day, keyed hash of the account ->
+/// sessions). The hash key is random at each start and the map is dropped at the end of the
+/// day, so nothing here can be read back as an account; a restart forgets it (an account may
+/// then count twice that day).
+static CALL_SESSIONS_TODAY: Mutex<(i64, BTreeMap<u64, i64>)> = Mutex::new((0, BTreeMap::new()));
+/// Largest values not yet written: (day, metric) -> value (written with GREATEST).
+static PENDING_MAX: Mutex<BTreeMap<(i64, &'static str), i64>> = Mutex::new(BTreeMap::new());
+
+/// Counts a call session of `account`: one more session today, one more distinct account when
+/// it is its first today, and the day's largest count for a single account.
+pub fn call_session(account: &str) {
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let hash = KEY.get_or_init(Default::default).hash_one(account);
+    let day = crate::now_millis().div_euclid(DAY_MS);
+    let (first, count) = call_session_at(&mut CALL_SESSIONS_TODAY.lock().unwrap(), hash, day);
+    bump(CALL_SESSIONS, 1);
+    if first {
+        bump(CALL_ACCOUNTS, 1);
+    }
+    let mut max = PENDING_MAX.lock().unwrap();
+    let top = max.entry((day, CALL_SESSIONS_TOP)).or_default();
+    *top = (*top).max(count);
+}
+
+/// (whether this is the account's first session of `day`, its sessions that day so far).
+fn call_session_at(today: &mut (i64, BTreeMap<u64, i64>), account_hash: u64, day: i64) -> (bool, i64) {
+    if today.0 != day {
+        *today = (day, BTreeMap::new());
+    }
+    let count = today.1.entry(account_hash).or_default();
+    *count += 1;
+    (*count == 1, *count)
 }
 
 /// How long a call id is remembered, so that an offer sent again (several devices, a retry
@@ -186,6 +302,8 @@ pub fn day_of(ms: i64) -> i64 {
 
 /// Writes the pending daily counters (failed writes are kept for the next flush).
 pub async fn flush(db: &MySqlPool) {
+    // Devices that stay connected over midnight count for the new day with no new connection.
+    connections_at(&mut PENDING_MAX.lock().unwrap(), crate::now_millis().div_euclid(DAY_MS), CONNECTIONS.load(Ordering::Relaxed));
     let pending = std::mem::take(&mut *PENDING.lock().unwrap());
     for ((day, metric), n) in pending {
         let r = sqlx::query!(
@@ -200,6 +318,41 @@ pub async fn flush(db: &MySqlPool) {
         if let Err(e) = r {
             tracing::warn!(error = %e, "write daily statistics failed");
             *PENDING.lock().unwrap().entry((day, metric)).or_default() += n;
+        }
+    }
+    let systems = std::mem::take(&mut *PENDING_SYSTEMS.lock().unwrap());
+    for ((day, country, system), n) in systems {
+        let metric = format!("{COUNTRY_SYSTEM}{}:{system}", String::from_utf8_lossy(&country));
+        let r = sqlx::query(
+            "INSERT INTO daily_stats (day, metric, value) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE value = value + VALUES(value)",
+        )
+        .bind(day)
+        .bind(&metric)
+        .bind(n)
+        .execute(db)
+        .await;
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "write country statistics failed");
+            *PENDING_SYSTEMS.lock().unwrap().entry((day, country, system)).or_default() += n;
+        }
+    }
+    let largest = std::mem::take(&mut *PENDING_MAX.lock().unwrap());
+    for ((day, metric), n) in largest {
+        let r = sqlx::query(
+            "INSERT INTO daily_stats (day, metric, value) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE value = GREATEST(value, VALUES(value))",
+        )
+        .bind(day)
+        .bind(metric)
+        .bind(n)
+        .execute(db)
+        .await;
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "write daily statistics failed");
+            let mut max = PENDING_MAX.lock().unwrap();
+            let v = max.entry((day, metric)).or_default();
+            *v = (*v).max(n);
         }
     }
     let countries = std::mem::take(&mut *PENDING_COUNTRIES.lock().unwrap());
@@ -258,6 +411,44 @@ mod tests {
         assert!(!call_started_at("call-a-for-the-test", t0 + 9 * 60_000), "a retry");
         assert!(call_started_at("call-b-for-the-test", t0 + 2_000));
         assert!(call_started_at("call-a-for-the-test", t0 + 9 * 60_000 + CALL_MEMORY_MS), "long after: another call");
+    }
+
+    #[test]
+    fn connections_peak_is_the_largest_of_the_day() {
+        let mut max = BTreeMap::new();
+        connections_at(&mut max, 100, 3);
+        connections_at(&mut max, 100, 7);
+        connections_at(&mut max, 100, 5);
+        connections_at(&mut max, 101, 2);
+        connections_at(&mut max, 102, 0);
+        assert_eq!(max.get(&(100, CONNECTIONS_PEAK)), Some(&7));
+        assert_eq!(max.get(&(101, CONNECTIONS_PEAK)), Some(&2));
+        assert_eq!(max.get(&(102, CONNECTIONS_PEAK)), None, "an empty day writes nothing");
+    }
+
+    #[test]
+    fn call_sessions_count_distinct_accounts_per_day() {
+        let mut today = (0, BTreeMap::new());
+        assert_eq!(call_session_at(&mut today, 11, 100), (true, 1));
+        assert_eq!(call_session_at(&mut today, 11, 100), (false, 2), "the same account again");
+        assert_eq!(call_session_at(&mut today, 22, 100), (true, 1));
+        assert_eq!(call_session_at(&mut today, 11, 100), (false, 3));
+        // The next day starts empty: yesterday's accounts are forgotten.
+        assert_eq!(call_session_at(&mut today, 11, 101), (true, 1));
+        assert_eq!(today.1.len(), 1);
+    }
+
+    #[test]
+    fn systems_of_devices() {
+        assert_eq!(system_of("android", None), "android");
+        assert_eq!(system_of("ios", Some("macos")), "ios");
+        assert_eq!(system_of("desktop", Some("linux")), "linux");
+        assert_eq!(system_of("desktop", None), "desktop", "an app older than the os parameter");
+        assert_eq!(system_of("desktop", Some("beos")), "desktop");
+        assert_eq!(system_of("cli", None), "other");
+        for (p, os) in [("android", None), ("desktop", Some("windows")), ("desktop", Some("macos")), ("web", None)] {
+            assert!(SYSTEMS.contains(&system_of(p, os)));
+        }
     }
 
     #[test]

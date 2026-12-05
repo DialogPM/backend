@@ -219,6 +219,7 @@ impl Hub {
             st.privacy_nobody.insert(h.account.clone(), privacy_nobody);
             st.subs_of.insert(h.id, (h.clone(), HashSet::new()));
             st.active += 1;
+            crate::metrics::connections(st.conns.len());
             let notify = if came_online {
                 Self::presence_change_locked(&st, &h.account, true, None)
             } else {
@@ -284,6 +285,7 @@ impl Hub {
             let mut disconnected = false;
             if st.conns.get(&key).map(|c| c.id) == Some(h.id) {
                 st.conns.remove(&key);
+                crate::metrics::connections(st.conns.len());
                 if let Some(devs) = st.account_conns.get_mut(&h.account) {
                     devs.remove(&h.device);
                     if devs.is_empty() {

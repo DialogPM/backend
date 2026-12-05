@@ -70,6 +70,7 @@ pub fn routes(st: &AppState) -> Router<AppState> {
         .route("/v1/admin/stats", get(stats))
         .route("/v1/admin/countries", get(countries))
         .route("/v1/admin/platforms", get(platforms))
+        .route("/v1/admin/groups", get(groups))
         .route("/v1/admin/reports", get(list_reports))
         .route("/v1/admin/reports/{id}/resolve", post(resolve_report))
         .route("/v1/admin/accounts", get(search_accounts))
@@ -415,7 +416,7 @@ async fn countries(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
     let today = metrics::day_of(crate::now_millis());
     let first = today - days + 1;
     let rows = sqlx::query(
-        "SELECT day, metric, value FROM daily_stats WHERE day >= ? AND day <= ? AND (metric LIKE 'active:%' OR metric LIKE 'reg:%')",
+        "SELECT day, metric, value FROM daily_stats WHERE day >= ? AND day <= ? AND (metric LIKE 'active:%' OR metric LIKE 'reg:%' OR metric LIKE 'sys:%')",
     )
     .bind(first)
     .bind(today)
@@ -426,11 +427,21 @@ async fn countries(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
         active_today: i64,
         active_days: i64,
         registrations: i64,
+        /// Active accounts per day summed over the period, by system.
+        systems: std::collections::BTreeMap<String, i64>,
     }
     let mut by_country: std::collections::BTreeMap<String, Totals> = Default::default();
     for r in &rows {
         let (metric, day, value) = (r.string("metric"), r.i64("day"), r.i64("value"));
         let Some((kind, country)) = metric.split_once(':') else { continue };
+        // `sys:<CC>:<system>`.
+        let (country, system) = match country.split_once(':') {
+            Some((country, system)) => (country, Some(system)),
+            None => (country, None),
+        };
+        if (kind == "sys") != system.is_some() {
+            continue;
+        }
         let t = by_country.entry(country.to_string()).or_default();
         match kind {
             "active" => {
@@ -440,6 +451,7 @@ async fn countries(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
                 }
             }
             "reg" => t.registrations += value,
+            "sys" => *t.systems.entry(system.unwrap_or_default().to_string()).or_default() += value,
             _ => {}
         }
     }
@@ -447,7 +459,12 @@ async fn countries(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
     items.sort_by(|a, b| b.1.active_days.cmp(&a.1.active_days).then(b.1.registrations.cmp(&a.1.registrations)).then(a.0.cmp(&b.0)));
     let items: Vec<Value> = items
         .into_iter()
-        .map(|(country, t)| json!({"country": country, "active_today": t.active_today, "active_days": t.active_days, "registrations": t.registrations}))
+        .map(|(country, t)| {
+            // Every system, in the order of `GET /platforms`; zeros where none connected.
+            let systems: serde_json::Map<String, Value> =
+                metrics::SYSTEMS.iter().map(|s| (s.to_string(), t.systems.get(*s).copied().unwrap_or(0).into())).collect();
+            json!({"country": country, "active_today": t.active_today, "active_days": t.active_days, "registrations": t.registrations, "systems": systems})
+        })
         .collect();
     Ok(reply(
         StatusCode::OK,
@@ -460,6 +477,25 @@ async fn countries(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
 /// The groups of `GET /platforms`, in the order they are returned. `desktop`: a desktop app
 /// that has not said its system yet (older than the `os` parameter); `other`: web and cli.
 const PLATFORM_GROUPS: [&str; 7] = ["android", "ios", "windows", "macos", "linux", "desktop", "other"];
+
+/// SQL for the group of a row of `devices` (one of PLATFORM_GROUPS), shared by `/platforms`
+/// and the account list.
+macro_rules! platform_group_sql {
+    () => {
+        "CASE WHEN platform = 'android' THEN 'android'
+              WHEN platform = 'ios' THEN 'ios'
+              WHEN platform = 'desktop' AND os IN ('windows', 'macos', 'linux') THEN os
+              WHEN platform = 'desktop' THEN 'desktop'
+              ELSE 'other' END"
+    };
+}
+
+/// The groups in a comma-separated list (as GROUP_CONCAT gives it), in the order of
+/// PLATFORM_GROUPS, each once; anything else is dropped.
+fn platform_list(joined: Option<&str>) -> Vec<&'static str> {
+    let have: Vec<&str> = joined.unwrap_or("").split(',').collect();
+    PLATFORM_GROUPS.iter().copied().filter(|g| have.contains(g)).collect()
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 struct PlatformTotals {
@@ -494,20 +530,16 @@ async fn platforms(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
     let days = int_param(&p, "days", 30, 1, 365)?;
     // The same days as /stats: from the start of the UTC day `days - 1` days ago.
     let since = (metrics::day_of(crate::now_millis()) - days + 1) * 86_400_000;
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "SELECT g, COUNT(*) AS devices, CAST(COALESCE(SUM(is_new), 0) AS SIGNED) AS new_devices,
                 CAST(COALESCE(SUM(is_active), 0) AS SIGNED) AS active_devices,
                 COUNT(DISTINCT CASE WHEN is_active = 1 THEN account_id END) AS active_accounts
-         FROM (SELECT account_id,
-                      CASE WHEN platform = 'android' THEN 'android'
-                           WHEN platform = 'ios' THEN 'ios'
-                           WHEN platform = 'desktop' AND os IN ('windows', 'macos', 'linux') THEN os
-                           WHEN platform = 'desktop' THEN 'desktop'
-                           ELSE 'other' END AS g,
-                      created_at >= ? AS is_new, last_seen_at >= ? AS is_active
+         FROM (SELECT account_id, ",
+        platform_group_sql!(),
+        " AS g, created_at >= ? AS is_new, last_seen_at >= ? AS is_active
                FROM devices) d
          GROUP BY g",
-    )
+    ))
     .bind(since)
     .bind(since)
     .fetch_all(&st.db)
@@ -532,6 +564,90 @@ async fn platforms(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
         .await?
         .i64("n");
     Ok(reply(StatusCode::OK, json!({"days": days, "active_accounts": total, "items": platform_items(&rows)})))
+}
+
+// --- GET /groups ---------------------------------------------------------------------------
+
+/// The sizes groups are counted by: (fewest members, most members; None = no upper bound).
+const GROUP_SIZES: [(i64, Option<i64>); 6] = [(0, Some(1)), (2, Some(2)), (3, Some(5)), (6, Some(10)), (11, Some(50)), (51, None)];
+
+/// Groups per size from (members, groups) pairs: one entry per GROUP_SIZES, zeros included.
+fn group_sizes(counts: &[(i64, i64)]) -> Vec<Value> {
+    GROUP_SIZES
+        .iter()
+        .map(|&(min, max)| {
+            let groups: i64 = counts.iter().filter(|(members, _)| *members >= min && max.is_none_or(|m| *members <= m)).map(|(_, n)| n).sum();
+            json!({"min": min, "max": max, "groups": groups})
+        })
+        .collect()
+}
+
+/// The two kinds of group: (name, table, members table). `v1`: the member list is on the
+/// server; `v2`: private groups (zkgroup), whose members the server holds only as ciphertexts.
+const GROUP_KINDS: [(&str, &str, &str); 2] = [("v1", "chat_groups", "group_members"), ("v2", "groups_v2", "group_members_v2")];
+
+/// How many groups exist, how many of them were created lately and how large they are: counts
+/// only, from the creation time and the member rows the server already holds. No group id,
+/// name, member or creator is read. A group deleted since (its last member left) is not
+/// counted: there is no history of groups.
+async fn groups(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
+    let p = params(&q);
+    let days = int_param(&p, "days", 30, 1, 365)?;
+    // The same UTC days as /stats.
+    let today = metrics::day_of(crate::now_millis());
+    let first = today - days + 1;
+    let since = |n: i64| (today - n + 1) * DAY_MS;
+    let mut kinds: Vec<Value> = Vec::new();
+    let mut per_day: HashMap<(i64, &str), i64> = HashMap::new();
+    let mut sum = [0i64; 4];
+    for (kind, table, members) in GROUP_KINDS {
+        let r = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total, CAST(COALESCE(SUM(created_at >= ?), 0) AS SIGNED) AS d1,
+                    CAST(COALESCE(SUM(created_at >= ?), 0) AS SIGNED) AS d7,
+                    CAST(COALESCE(SUM(created_at >= ?), 0) AS SIGNED) AS d30
+             FROM {table}"
+        ))
+        .bind(since(1))
+        .bind(since(7))
+        .bind(since(30))
+        .fetch_one(&st.db)
+        .await?;
+        let totals = [r.i64("total"), r.i64("d1"), r.i64("d7"), r.i64("d30")];
+        for (a, b) in sum.iter_mut().zip(totals) {
+            *a += b;
+        }
+        let sizes: Vec<(i64, i64)> = sqlx::query(&format!(
+            "SELECT members, COUNT(*) AS n
+             FROM (SELECT COUNT(m.group_id) AS members FROM {table} g LEFT JOIN {members} m ON m.group_id = g.id GROUP BY g.id) t
+             GROUP BY members"
+        ))
+        .fetch_all(&st.db)
+        .await?
+        .iter()
+        .map(|r| (r.i64("members"), r.i64("n")))
+        .collect();
+        for r in sqlx::query(&format!("SELECT FLOOR(created_at / {DAY_MS}) AS day, COUNT(*) AS n FROM {table} WHERE created_at >= ? GROUP BY day"))
+            .bind(first * DAY_MS)
+            .fetch_all(&st.db)
+            .await?
+        {
+            per_day.insert((r.i64("day"), kind), r.i64("n"));
+        }
+        kinds.push(json!({
+            "kind": kind, "total": totals[0], "new_today": totals[1], "new_7d": totals[2], "new_30d": totals[3],
+            "sizes": group_sizes(&sizes),
+        }));
+    }
+    let series: Vec<Value> = (first..=today)
+        .map(|d| {
+            let n = |kind| per_day.get(&(d, kind)).copied().unwrap_or(0);
+            json!({"date": metrics::date_string(d), "v1": n("v1"), "v2": n("v2")})
+        })
+        .collect();
+    Ok(reply(
+        StatusCode::OK,
+        json!({"days": days, "total": sum[0], "new_today": sum[1], "new_7d": sum[2], "new_30d": sum[3], "kinds": kinds, "series": series}),
+    ))
 }
 
 // --- GET /stats ----------------------------------------------------------------------------
@@ -668,6 +784,19 @@ async fn resolve_report(State(st): State<AppState>, Path(id): Path<String>, body
 
 // --- accounts ---------------------------------------------------------------------------------
 
+/// A value bound to the account list query.
+enum Bind {
+    Text(String),
+    Int(i64),
+}
+
+fn bound<'q>(sql: &'q str, binds: &'q [Bind]) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
+    binds.iter().fold(sqlx::query(sql), |q, b| match b {
+        Bind::Text(s) => q.bind(s.as_str()),
+        Bind::Int(n) => q.bind(*n),
+    })
+}
+
 async fn search_accounts(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
     let p = params(&q);
     let query = p.get("query").map(|s| s.trim().to_string()).unwrap_or_default();
@@ -675,53 +804,82 @@ async fn search_accounts(State(st): State<AppState>, RawQuery(q): RawQuery) -> A
     if query.len() > 64 {
         return Err(bad_request("query too long"));
     }
-    if query.is_empty() {
-        // Without a query: every account, newest first, one page at a time.
-        let offset = int_param(&p, "offset", 0, 0, i64::MAX)?;
-        let total: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM accounts").fetch_one(&st.db).await?;
-        let rows = sqlx::query(&format!("{ACCOUNT_ROW_SQL} ORDER BY a.created_at DESC LIMIT ? OFFSET ?"))
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&st.db)
-            .await?;
-        let items: Vec<Value> = rows.iter().map(account_row_json).collect();
-        return Ok(reply(StatusCode::OK, json!({"total": total, "items": items})));
+    // Filters, on what the list already shows: a device seen in the last `active_hours` hours
+    // (the "last seen" column), created at or after `created_since` (the "created" column).
+    let now = crate::now_millis();
+    let active_hours = int_param(&p, "active_hours", 0, 1, 24 * 365)?;
+    let created_since = int_param(&p, "created_since", -1, 0, i64::MAX)?;
+    let mut filters: Vec<&str> = Vec::new();
+    let mut filter_binds: Vec<Bind> = Vec::new();
+    if active_hours > 0 {
+        filters.push("EXISTS (SELECT 1 FROM devices d WHERE d.account_id = a.id AND d.last_seen_at >= ?)");
+        filter_binds.push(Bind::Int(now - active_hours * 3_600_000));
     }
+    if created_since >= 0 {
+        filters.push("a.created_at >= ?");
+        filter_binds.push(Bind::Int(created_since));
+    }
+    // What was applied, so that the panel can tell a server that knows the filters from an
+    // older one, which ignores them and lists everything.
+    let applied = json!({
+        "active_hours": (active_hours > 0).then_some(active_hours),
+        "created_since": (created_since >= 0).then_some(created_since),
+    });
     let mut conds: Vec<&str> = Vec::new();
-    let mut binds: Vec<String> = Vec::new();
-    if crate::ids::valid_number(&query) {
-        conds.push("a.number = ?");
-        binds.push(query.clone());
+    let mut binds: Vec<Bind> = Vec::new();
+    if !query.is_empty() {
+        if crate::ids::valid_number(&query) {
+            conds.push("a.number = ?");
+            binds.push(Bind::Text(query.clone()));
+        }
+        let (username, username_ok) = crate::api::username::normalize_username(&query);
+        if username_ok {
+            conds.push("a.username = ?");
+            binds.push(Bind::Text(username));
+        }
+        let prefix = query.to_ascii_lowercase();
+        if (4..=36).contains(&prefix.len()) && prefix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            conds.push("a.id LIKE ?");
+            binds.push(Bind::Text(format!("{prefix}%")));
+        }
+        if conds.is_empty() {
+            return Err(bad_request("query must be an account number, a username or an account id prefix of at least 4 characters"));
+        }
     }
-    let (username, username_ok) = crate::api::username::normalize_username(&query);
-    if username_ok {
-        conds.push("a.username = ?");
-        binds.push(username);
+    let mut clauses: Vec<String> = Vec::new();
+    if !conds.is_empty() {
+        clauses.push(format!("({})", conds.join(" OR ")));
     }
-    let prefix = query.to_ascii_lowercase();
-    if (4..=36).contains(&prefix.len()) && prefix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        conds.push("a.id LIKE ?");
-        binds.push(format!("{prefix}%"));
-    }
-    if conds.is_empty() {
-        return Err(bad_request("query must be an account number, a username or an account id prefix of at least 4 characters"));
-    }
-    let sql = format!("{ACCOUNT_ROW_SQL} WHERE {} ORDER BY a.created_at DESC LIMIT ?", conds.join(" OR "));
-    let mut q = sqlx::query(&sql);
-    for b in &binds {
-        q = q.bind(b);
-    }
-    let rows = q.bind(limit).fetch_all(&st.db).await?;
+    clauses.extend(filters.iter().map(|f| f.to_string()));
+    binds.extend(filter_binds);
+    let filter = if clauses.is_empty() { String::new() } else { format!(" WHERE {}", clauses.join(" AND ")) };
+    // Without a query: every account (that passes the filters), newest first, one page at a
+    // time. A search returns its few matches at once.
+    let offset = if query.is_empty() { int_param(&p, "offset", 0, 0, i64::MAX)? } else { 0 };
+    let list_sql = format!("{ACCOUNT_ROW_SQL}{filter} ORDER BY a.created_at DESC LIMIT ? OFFSET ?");
+    let rows = bound(&list_sql, &binds).bind(limit).bind(offset).fetch_all(&st.db).await?;
     let items: Vec<Value> = rows.iter().map(account_row_json).collect();
-    Ok(reply(StatusCode::OK, json!({"total": items.len(), "items": items})))
+    let total = if query.is_empty() {
+        let count_sql = format!("SELECT COUNT(*) AS v FROM accounts a{filter}");
+        bound(&count_sql, &binds).fetch_one(&st.db).await?.i64("v")
+    } else {
+        items.len() as i64
+    };
+    Ok(reply(StatusCode::OK, json!({"total": total, "items": items, "filter": applied})))
 }
 
-/// One row of the account list / search results.
-const ACCOUNT_ROW_SQL: &str = "SELECT a.id, a.number, a.username, a.created_at, a.banned_at,
+/// One row of the account list / search results. `platforms`: the groups of its devices
+/// (platform_group_sql), comma-separated.
+const ACCOUNT_ROW_SQL: &str = concat!(
+    "SELECT a.id, a.number, a.username, a.created_at, a.banned_at,
         a.inactive_delete_days, a.last_active_at,
         (SELECT COUNT(*) FROM devices d WHERE d.account_id = a.id) AS devices,
-        (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.account_id = a.id) AS last_seen_at
-     FROM accounts a";
+        (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.account_id = a.id) AS last_seen_at,
+        (SELECT GROUP_CONCAT(DISTINCT ",
+    platform_group_sql!(),
+    ") FROM devices d WHERE d.account_id = a.id) AS platforms
+     FROM accounts a"
+);
 
 fn account_row_json(r: &sqlx::mysql::MySqlRow) -> Value {
     json!({
@@ -731,6 +889,7 @@ fn account_row_json(r: &sqlx::mysql::MySqlRow) -> Value {
         "created_at": r.i64("created_at"),
         "banned_at": r.opt_i64("banned_at"),
         "devices": r.i64("devices"),
+        "platforms": platform_list(r.opt_string("platforms").as_deref()),
         "last_seen_at": r.opt_i64("last_seen_at"),
         "last_active_at": r.i64("last_active_at").max(r.i64("created_at")),
         "inactive_delete_days": r.i64("inactive_delete_days"),
@@ -760,19 +919,23 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
     .await?
     .ok_or_else(|| not_found("unknown account"))?;
     // Device names are encrypted for the account's own devices: never returned.
-    let devices: Vec<Value> = sqlx::query!(
-        "SELECT device_id AS `device_id: i64`, platform AS `platform: String`, created_at, last_seen_at FROM devices WHERE account_id = ? ORDER BY device_id",
-        id
-    )
+    let devices: Vec<Value> = sqlx::query(concat!(
+        "SELECT device_id, platform, ",
+        platform_group_sql!(),
+        " AS device_system, created_at, last_seen_at FROM devices WHERE account_id = ? ORDER BY device_id"
+    ))
+    .bind(&id)
     .fetch_all(&st.db)
     .await?
     .iter()
     .map(|d| {
         json!({
-            "device_id": d.device_id,
-            "platform": d.platform,
-            "created_at": d.created_at,
-            "last_seen_at": d.last_seen_at,
+            "device_id": d.i64("device_id"),
+            "platform": d.string("platform"),
+            // The group of `GET /platforms`: a desktop by its system once the app said it.
+            "system": d.string("device_system"),
+            "created_at": d.i64("created_at"),
+            "last_seen_at": d.i64("last_seen_at"),
         })
     })
     .collect();
@@ -967,6 +1130,25 @@ mod tests {
         assert_eq!(items[4], json!({"platform": "linux", "devices": 4, "new_devices": 1, "active_devices": 3, "active_accounts": 2}));
         // A group without devices is there with zeros, the desktops of unknown system included.
         assert_eq!(items[5], json!({"platform": "desktop", "devices": 0, "new_devices": 0, "active_devices": 0, "active_accounts": 0}));
+    }
+
+    #[test]
+    fn account_platforms_are_listed_once_in_a_fixed_order() {
+        assert_eq!(platform_list(Some("linux,android,linux,bogus,ios")), ["android", "ios", "linux"]);
+        assert_eq!(platform_list(Some("desktop")), ["desktop"]);
+        assert!(platform_list(Some("")).is_empty());
+        assert!(platform_list(None).is_empty(), "an account without devices");
+    }
+
+    #[test]
+    fn groups_are_counted_by_size() {
+        // (members, groups): an empty group and one of a single member share the first entry.
+        let sizes = group_sizes(&[(0, 1), (1, 2), (2, 4), (3, 1), (5, 1), (6, 1), (10, 1), (11, 1), (50, 1), (51, 1), (900, 2)]);
+        let groups: Vec<i64> = sizes.iter().map(|s| s["groups"].as_i64().unwrap()).collect();
+        assert_eq!(groups, [3, 4, 2, 2, 2, 3]);
+        assert_eq!(sizes[0], json!({"min": 0, "max": 1, "groups": 3}));
+        assert_eq!(sizes[5], json!({"min": 51, "max": null, "groups": 3}));
+        assert_eq!(group_sizes(&[]).iter().map(|s| s["groups"].as_i64().unwrap()).sum::<i64>(), 0);
     }
 
     #[test]

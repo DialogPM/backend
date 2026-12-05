@@ -256,6 +256,7 @@ async fn store_upload(st: &AppState, id: &str, size: i64, body: Body) -> ApiResu
         .execute(&st.db)
         .await?;
     crate::metrics::bump(crate::metrics::ATTACHMENTS_UPLOADED, 1);
+    crate::metrics::bump(crate::metrics::ATTACHMENT_BYTES, size);
     Ok(no_content())
 }
 

@@ -482,8 +482,9 @@ pub async fn ack_message(
 
 /// Daily activity totals (admin statistics): an account is counted the first time it connects
 /// in a day, in total and, with a GeoIP database, for the country it connects from. The
-/// country goes into that day's total only; the account keeps just the day it was counted.
-async fn count_active(st: &AppState, account: &str, country: Option<crate::geoip::Country>) {
+/// country goes into that day's total only, also split by the system of the device that
+/// connected (`sys:<CC>:<system>`); the account keeps just the day it was counted.
+async fn count_active(st: &AppState, account: &str, device: i64, country: Option<crate::geoip::Country>) {
     let today = crate::metrics::day_of(crate::now_millis());
     let first = sqlx::query("UPDATE accounts SET stats_day = ? WHERE id = ? AND (stats_day IS NULL OR stats_day < ?)")
         .bind(today)
@@ -496,6 +497,14 @@ async fn count_active(st: &AppState, account: &str, country: Option<crate::geoip
             crate::metrics::bump(crate::metrics::ACTIVE_ACCOUNTS, 1);
             if let Some(country) = country {
                 crate::metrics::bump_country(crate::metrics::COUNTRY_ACTIVE, country);
+                match sqlx::query("SELECT platform, os FROM devices WHERE account_id = ? AND device_id = ?").bind(account).bind(device).fetch_optional(&st.db).await {
+                    Ok(Some(d)) => {
+                        let system = crate::metrics::system_of(&d.string("platform"), d.opt_string("os").as_deref());
+                        crate::metrics::bump_country_system(country, system);
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(error = %e, "count active system failed"),
+                }
             }
         }
         Ok(_) => {}
@@ -529,7 +538,6 @@ pub async fn websocket(
         // Like coder/websocket: a request that is not a WebSocket handshake gets 426.
         Err(e) => return (StatusCode::UPGRADE_REQUIRED, e.body_text()).into_response(),
     };
-    count_active(&st, &p.account, st.client_country(&headers, peer)).await;
     // `?os=windows|macos|linux`: which system a desktop app runs on, for the admin statistics
     // per platform. Kept on the device as that one word; anything else is ignored.
     if let Some(os) = crate::validate::desktop_os_param(query.as_deref().unwrap_or("")) {
@@ -544,6 +552,8 @@ pub async fn websocket(
             tracing::warn!(error = %e, "store device os failed");
         }
     }
+    // After the system was stored: the day's totals name it.
+    count_active(&st, &p.account, p.device, st.client_country(&headers, peer)).await;
     let hub = st.hub.clone();
     ws.max_message_size(256 << 10)
         .on_upgrade(move |socket| hub.serve(socket, p.account, p.device, privacy == "nobody", active))

@@ -59,6 +59,9 @@ pub fn turn_credentials(
 
 /// GET /v1/calls/ice
 pub async fn ice_servers(State(st): State<AppState>, p: Principal) -> ApiResult {
+    // An app asks when it starts or accepts a call: the daily totals of call sessions and of
+    // distinct accounts in calls (admin statistics). Which account is not kept.
+    crate::metrics::call_session(&p.account);
     let mut servers = Vec::new();
     if !st.cfg.stun_urls.is_empty() {
         servers.push(IceServer {
