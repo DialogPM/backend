@@ -138,7 +138,20 @@ pub const GROUP_ENVELOPES: &str = "group_envelopes";
 pub const ATTACHMENT_BYTES: &str = "attachment_bytes";
 /// The most devices connected at the same time that day.
 pub const CONNECTIONS_PEAK: &str = "connections_peak";
-pub const DAILY_METRICS: [&str; 13] = [
+/// Messages bots sent to people (Bot API sendMessage and sendPhoto, and the owner's test
+/// message). Which bot and to whom is not kept.
+pub const BOT_MESSAGES: &str = "bot_messages";
+/// Text messages people wrote to bots.
+pub const BOT_USER_MESSAGES: &str = "bot_user_messages";
+/// Buttons of bot messages that people pressed.
+pub const BOT_CALLBACKS: &str = "bot_callbacks";
+/// Chats with a bot started for the first time (a person and a bot that had none before).
+pub const BOT_STARTS: &str = "bot_starts";
+/// Distinct bots that sent a message that day. Which bots is never written anywhere.
+pub const BOTS_SENDING: &str = "bots_sending";
+/// Distinct accounts that wrote to a bot, pressed a bot's button or started one that day.
+pub const BOT_USERS: &str = "bot_users";
+pub const DAILY_METRICS: [&str; 19] = [
     REGISTRATIONS,
     NEW_DEVICES,
     ENVELOPES_SENT,
@@ -152,7 +165,58 @@ pub const DAILY_METRICS: [&str; 13] = [
     GROUP_ENVELOPES,
     ATTACHMENT_BYTES,
     CONNECTIONS_PEAK,
+    BOT_MESSAGES,
+    BOT_USER_MESSAGES,
+    BOT_CALLBACKS,
+    BOT_STARTS,
+    BOTS_SENDING,
+    BOT_USERS,
 ];
+
+/// Ids seen today, in memory only, for the "distinct per day" totals: (day, keyed hashes).
+/// As with the call sessions: the hash key is random at each start and the set is dropped
+/// when the day ends, so it cannot be read back as bots or accounts; a restart forgets it (a
+/// bot or an account may then count twice that day).
+type SeenToday = Mutex<(i64, std::collections::BTreeSet<u64>)>;
+static BOTS_SENDING_TODAY: SeenToday = Mutex::new((0, std::collections::BTreeSet::new()));
+static BOT_USERS_TODAY: SeenToday = Mutex::new((0, std::collections::BTreeSet::new()));
+
+fn private_hash(id: &str) -> u64 {
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    KEY.get_or_init(Default::default).hash_one(id)
+}
+
+/// Whether `hash` is new in `seen` on `day` (and remembers it for the rest of that day).
+fn first_today(seen: &mut (i64, std::collections::BTreeSet<u64>), hash: u64, day: i64) -> bool {
+    if seen.0 != day {
+        *seen = (day, Default::default());
+    }
+    seen.1.insert(hash)
+}
+
+fn count_distinct(seen: &SeenToday, metric: &'static str, id: &str) {
+    let day = crate::now_millis().div_euclid(DAY_MS);
+    if first_today(&mut seen.lock().unwrap(), private_hash(id), day) {
+        bump(metric, 1);
+    }
+}
+
+/// A bot sent a message to someone.
+pub fn bot_message(bot: &str) {
+    bump(BOT_MESSAGES, 1);
+    count_distinct(&BOTS_SENDING_TODAY, BOTS_SENDING, bot);
+}
+
+/// An account did something in a chat with a bot: `metric` is BOT_USER_MESSAGES (wrote),
+/// BOT_CALLBACKS (pressed a button) or BOT_STARTS (started the bot for the first time); None
+/// for a start of a chat that existed (counted only among the day's accounts).
+pub fn bot_user(account: &str, metric: Option<&'static str>) {
+    if let Some(metric) = metric {
+        bump(metric, 1);
+    }
+    count_distinct(&BOT_USERS_TODAY, BOT_USERS, account);
+}
 
 /// Devices connected now (set by the socket hub at every connect and disconnect).
 static CONNECTIONS: AtomicI64 = AtomicI64::new(0);
@@ -436,6 +500,20 @@ mod tests {
         // The next day starts empty: yesterday's accounts are forgotten.
         assert_eq!(call_session_at(&mut today, 11, 101), (true, 1));
         assert_eq!(today.1.len(), 1);
+    }
+
+    #[test]
+    fn distinct_ids_count_once_a_day() {
+        let mut seen = (0, Default::default());
+        assert!(first_today(&mut seen, 7, 200));
+        assert!(!first_today(&mut seen, 7, 200), "the same bot or account again");
+        assert!(first_today(&mut seen, 8, 200));
+        // The next day starts empty.
+        assert!(first_today(&mut seen, 7, 201));
+        assert_eq!(seen.1.len(), 1);
+        // The hash is keyed: stable within a run, and not the id itself.
+        assert_eq!(private_hash("bot-a"), private_hash("bot-a"));
+        assert_ne!(private_hash("bot-a"), private_hash("bot-b"));
     }
 
     #[test]

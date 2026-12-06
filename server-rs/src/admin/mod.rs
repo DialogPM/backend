@@ -266,8 +266,13 @@ async fn db_overview(db: &MySqlPool) -> Result<Value, sqlx::Error> {
         None
     };
     let open_reports = n(scalar(db, "SELECT COUNT(*) AS v FROM spam_reports WHERE resolved_at IS NULL", &[]).await?);
+    let aliases = sqlx::query("SELECT COUNT(*) AS total, COUNT(DISTINCT account_id) AS accounts FROM username_aliases").fetch_one(db).await?;
     let v = json!({
-        "accounts": {"total": accounts_total, "new_24h": new_24h, "new_7d": new_7d, "banned": banned},
+        "accounts": {
+            "total": accounts_total, "new_24h": new_24h, "new_7d": new_7d, "banned": banned,
+            // Aliases that exist, and the accounts that have at least one.
+            "aliases": aliases.i64("total"), "with_aliases": aliases.i64("accounts"),
+        },
         "devices": {"total": devices_total, "active_24h": active_24h, "active_7d": active_7d},
         "messages": {
             "queued_envelopes": env.n.unwrap_or(0),
@@ -877,7 +882,8 @@ const ACCOUNT_ROW_SQL: &str = concat!(
         (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.account_id = a.id) AS last_seen_at,
         (SELECT GROUP_CONCAT(DISTINCT ",
     platform_group_sql!(),
-    ") FROM devices d WHERE d.account_id = a.id) AS platforms
+    ") FROM devices d WHERE d.account_id = a.id) AS platforms,
+        (SELECT COUNT(*) FROM username_aliases u WHERE u.account_id = a.id) AS aliases
      FROM accounts a"
 );
 
@@ -890,6 +896,8 @@ fn account_row_json(r: &sqlx::mysql::MySqlRow) -> Value {
         "banned_at": r.opt_i64("banned_at"),
         "devices": r.i64("devices"),
         "platforms": platform_list(r.opt_string("platforms").as_deref()),
+        // How many aliases (more names that lead to the account); the names are in the detail.
+        "aliases": r.i64("aliases"),
         "last_seen_at": r.opt_i64("last_seen_at"),
         "last_active_at": r.i64("last_active_at").max(r.i64("created_at")),
         "inactive_delete_days": r.i64("inactive_delete_days"),
@@ -939,6 +947,15 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
         })
     })
     .collect();
+    // The account's aliases: public names (anyone who looks one up finds the account), oldest
+    // first. Their links are not returned.
+    let aliases: Vec<Value> = sqlx::query("SELECT alias, display_name, created_at FROM username_aliases WHERE account_id = ? ORDER BY created_at, alias")
+        .bind(&id)
+        .fetch_all(&st.db)
+        .await?
+        .iter()
+        .map(|a| json!({"alias": a.string("alias"), "display_name": a.opt_string("display_name"), "created_at": a.i64("created_at")}))
+        .collect();
     let against = sqlx::query!("SELECT COUNT(*) AS `v!: i64` FROM spam_reports WHERE reported_id = ?", id)
         .fetch_one(&st.db)
         .await?
@@ -969,6 +986,7 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
             "inactive_delete_days": inactivity.i64("inactive_delete_days"),
             "inactive_delete_at": inactive_delete_at(&inactivity),
             "devices": devices,
+            "aliases": aliases,
             "reports_against": against,
             "reports_by": by,
             // The key a badge is signed over, and the badge the account has (null: none).

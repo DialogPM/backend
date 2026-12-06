@@ -589,6 +589,8 @@ pub async fn start(State(st): State<AppState>, p: Principal, Path(id): Path<Stri
         return Err(forbidden("this bot is disabled").with("reason", "bot_disabled"));
     }
     let now = crate::now_millis();
+    // For the daily totals: a chat that did not exist is a new start.
+    let existed = chat_id(&st, &bot, &p.account).await?.is_some();
     sqlx::query(
         "INSERT INTO bot_chats (bot_id, account_id, chat_id, active, created_at, updated_at) VALUES (?,?,?,1,?,?)
          ON DUPLICATE KEY UPDATE active = 1, updated_at = VALUES(updated_at)",
@@ -602,6 +604,7 @@ pub async fn start(State(st): State<AppState>, p: Principal, Path(id): Path<Stri
     .await?;
     let chat = chat_id(&st, &bot, &p.account).await?.ok_or_else(|| not_found("unknown bot"))?.0;
     push_update(&st, &bot, &chat, "message", Some(&ids::new_uuid()), Some("/start")).await?;
+    crate::metrics::bot_user(&p.account, (!existed).then_some(crate::metrics::BOT_STARTS));
     announce_state(&st, &p, &bot, "active");
     Ok(reply(StatusCode::OK, json!({"state": "active"})))
 }
@@ -660,6 +663,7 @@ pub async fn send_to_bot(State(st): State<AppState>, p: Principal, Path(id): Pat
                 .await?;
             if seen.is_none() {
                 push_update(&st, &bot, &chat, "message", Some(&message_id), Some(&text)).await?;
+                crate::metrics::bot_user(&p.account, Some(crate::metrics::BOT_USER_MESSAGES));
             }
         }
         _ => return Err(forbidden("start the bot first").with("reason", "bot_not_started")),
@@ -692,7 +696,10 @@ pub async fn callback(State(st): State<AppState>, p: Principal, Path(id): Path<S
         return Err(forbidden("this bot is disabled").with("reason", "bot_disabled"));
     }
     match chat_id(&st, &bot, &p.account).await? {
-        Some((chat, true)) => push_update(&st, &bot, &chat, "callback", Some(&message_id), Some(&req.data)).await?,
+        Some((chat, true)) => {
+            push_update(&st, &bot, &chat, "callback", Some(&message_id), Some(&req.data)).await?;
+            crate::metrics::bot_user(&p.account, Some(crate::metrics::BOT_CALLBACKS));
+        }
         _ => return Err(forbidden("start the bot first").with("reason", "bot_not_started")),
     }
     Ok(no_content())
@@ -974,6 +981,7 @@ async fn deliver_bot_message(
     messages::drop_for_full_queues(&mut tx, &mut envs).await?;
     messages::insert_envelopes(&mut tx, &envs).await?;
     tx.commit().await?;
+    crate::metrics::bot_message(bot);
     messages::deliver(st, &envs, false);
     ok(json!({"message_id": message_id, "date": now / 1000, "chat": {"id": chat}}))
 }
