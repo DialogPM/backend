@@ -556,7 +556,7 @@ pub async fn websocket(
     count_active(&st, &p.account, p.device, st.client_country(&headers, peer)).await;
     let hub = st.hub.clone();
     ws.max_message_size(256 << 10)
-        .on_upgrade(move |socket| hub.serve(socket, p.account, p.device, privacy == "nobody", active))
+        .on_upgrade(move |socket| hub.serve(socket, p.account, p.device, p.token_hash, privacy == "nobody", active))
 }
 
 #[cfg(test)]

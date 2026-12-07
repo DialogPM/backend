@@ -130,6 +130,18 @@ impl Limiter {
         Err(wait.max(Duration::from_secs(1)))
     }
 
+    /// How long until `key` has a token again, when it has none now. Takes nothing: for
+    /// refusing early a caller whose failures are what the rule counts.
+    pub fn exhausted(&self, key: &str, rule: Rule) -> Option<Duration> {
+        if rule.disabled() {
+            return None;
+        }
+        let map = self.buckets.lock().unwrap();
+        let b = map.get(key).filter(|b| b.rule == rule)?;
+        let tokens = (b.tokens + b.last.elapsed().as_secs_f64() * rule.rate()).min(rule.burst as f64);
+        (tokens < 1.0).then(|| Duration::from_secs_f64((1.0 - tokens) / rule.rate()).max(Duration::from_secs(1)))
+    }
+
     /// Removes buckets that have fully refilled; returns how many.
     pub fn cleanup(&self) -> usize {
         let now = Instant::now();
@@ -248,6 +260,27 @@ pub struct Rules {
     pub bot_message_account: Rule,
     /// Bots created, changed or deleted per account.
     pub bot_manage_account: Rule,
+    /// Bot API calls of one bot, every method together.
+    pub bot_api: Rule,
+    /// sendPhoto calls of one bot, counted before the picture is read.
+    pub bot_photo: Rule,
+    /// Anonymous pre-key fetches per (IP, target account): what `keys_pair` is for
+    /// authenticated fetches.
+    pub sealed_keys_pair: Rule,
+    /// Verification SMS requested per IP, all accounts together.
+    pub phone_ip: Rule,
+    /// Verification SMS sent by the whole server per day (each one costs money).
+    pub sms_daily: Rule,
+    /// PUT /v1/vault/records per account.
+    pub vault_put_account: Rule,
+    /// GET /v1/vault/records per account.
+    pub vault_get_account: Rule,
+    /// POST /v1/groups (v1 groups created) per account.
+    pub group_create_account: Rule,
+    /// Anonymous (sealed sender) deliveries per (IP, destination account).
+    pub sealed_pair: Rule,
+    /// Usernames and aliases claimed, changed or released per account.
+    pub username_change_account: Rule,
 }
 
 impl Rules {
@@ -295,6 +328,18 @@ impl Rules {
             bot_send_chat: Rule::new(60, min(1)),
             bot_message_account: Rule::new(120, min(1)),
             bot_manage_account: Rule::new(60, min(10)),
+            // 60 per second sustained: twice what a bot may send, so polling, commands and
+            // getMe never compete with sending.
+            bot_api: Rule::new(3600, min(1)),
+            bot_photo: Rule::new(60, min(1)),
+            sealed_keys_pair: Rule::new(20, min(60)),
+            phone_ip: Rule::new(10, min(60)),
+            sms_daily: Rule::new(2000, min(24 * 60)),
+            vault_put_account: Rule::new(120, min(1)),
+            vault_get_account: Rule::new(240, min(1)),
+            group_create_account: Rule::new(30, min(10)),
+            sealed_pair: Rule::new(300, min(1)),
+            username_change_account: Rule::new(20, min(60)),
         }
     }
 }
@@ -441,6 +486,24 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_looks_without_taking() {
+        let l = Limiter::new();
+        let rule = Rule::new(2, Duration::from_secs(60));
+        // Unknown key, or tokens left: not exhausted, and asking costs nothing.
+        assert!(l.exhausted("k", rule).is_none());
+        assert!(l.allow("k", rule).is_ok());
+        for _ in 0..10 {
+            assert!(l.exhausted("k", rule).is_none());
+        }
+        assert!(l.allow("k", rule).is_ok());
+        let wait = l.exhausted("k", rule).expect("no token left");
+        assert!(wait >= Duration::from_secs(1) && wait <= Duration::from_secs(31), "{wait:?}");
+        assert!(l.allow("k", rule).is_err());
+        assert!(l.exhausted("other", rule).is_none());
+        assert!(l.exhausted("k", Rule::default()).is_none());
+    }
+
+    #[test]
     fn default_table_limits_everything() {
         let d = Rules::defaults();
         for (name, r) in [
@@ -458,6 +521,10 @@ mod tests {
             ("group_modify", d.group_modify), ("kt_entries_ip", d.kt_entries_ip),
             ("group_create_ip", d.group_create_ip), ("provision_poll_ip", d.provision_poll_ip),
             ("zk_credentials_account", d.zk_credentials_account),
+            ("bot_api", d.bot_api), ("bot_photo", d.bot_photo), ("sealed_keys_pair", d.sealed_keys_pair),
+            ("phone_ip", d.phone_ip), ("sms_daily", d.sms_daily), ("vault_put_account", d.vault_put_account),
+            ("vault_get_account", d.vault_get_account), ("group_create_account", d.group_create_account),
+            ("sealed_pair", d.sealed_pair), ("username_change_account", d.username_change_account),
         ] {
             assert!(!r.disabled(), "{name} is not limited");
         }

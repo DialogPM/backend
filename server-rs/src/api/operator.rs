@@ -19,7 +19,12 @@ const PAGE: i64 = 100;
 
 /// The badge of an account for its directory entry (None: not an official account).
 pub(crate) async fn badge_of(st: &AppState, account: &str) -> Result<Option<Value>, sqlx::Error> {
-    let row = sqlx::query("SELECT label, issued_at, signer, signature FROM operator_badges WHERE account_id = ?")
+    // Not for a banned account: the badge row is kept (lifting the ban brings it back), but
+    // nobody is told that a banned account is official.
+    let row = sqlx::query(
+        "SELECT b.label, b.issued_at, b.signer, b.signature FROM operator_badges b
+         JOIN accounts a ON a.id = b.account_id WHERE b.account_id = ? AND a.banned_at IS NULL",
+    )
         .bind(account)
         .fetch_optional(&st.db)
         .await?;

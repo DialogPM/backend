@@ -10,7 +10,7 @@ use crate::db::RowExt;
 use crate::state::AppState;
 
 /// Attachments never (successfully) uploaded are removed after this.
-const STALE_UPLOAD_AGE_MS: i64 = 24 * 3600 * 1000;
+pub const STALE_UPLOAD_AGE_MS: i64 = 24 * 3600 * 1000;
 const CLEANUP_BATCH: i64 = 5000;
 const DAY_MS: i64 = 86_400_000;
 /// Inactive accounts deleted per run at most (each one is a transaction of its own).
@@ -149,7 +149,9 @@ pub async fn run_once(st: &AppState) {
             for r in rows {
                 let account = r.id;
                 if !st.hub.connected_devices(&account).is_empty() {
+                    st.prov.revoke(&account, None);
                     st.hub.close_account(&account, &serde_json::json!({"kind": "account_banned"}), "account banned");
+                    crate::api::bots::wake_owner(st, &account).await;
                     info!(account = %account, "closed sockets of banned account");
                 }
             }
@@ -218,6 +220,7 @@ async fn unlink_inactive_devices(st: &AppState, cutoff: i64) -> Result<usize, sq
             continue;
         }
         n += 1;
+        st.prov.revoke(&account, Some(device));
         st.hub.close_device(&account, device, "device inactive");
         st.hub
             .send_event(&account, device, &serde_json::json!({"kind": "devices_changed"}));

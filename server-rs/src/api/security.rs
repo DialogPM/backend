@@ -441,6 +441,18 @@ pub async fn list_login_requests(State(st): State<AppState>, p: Principal) -> Ap
     Ok(reply(StatusCode::OK, json!({"requests": out})))
 }
 
+/// Whether the device that authenticated the request still exists with the same token, read
+/// with a lock inside `tx` (the caller holds the account row).
+pub(crate) async fn device_still_linked(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, p: &Principal) -> Result<bool, ApiError> {
+    let row = sqlx::query("SELECT device_id FROM devices WHERE account_id = ? AND device_id = ? AND token_hash = ? FOR UPDATE")
+        .bind(&p.account)
+        .bind(p.device)
+        .bind(&p.token_hash)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.is_some())
+}
+
 #[derive(Deserialize)]
 struct AnswerRequest {
     #[serde(default)]
@@ -462,6 +474,18 @@ pub async fn answer_login_request(
     if !valid_request_id(&id) {
         return Err(not_found("no such login request"));
     }
+    let mut tx = st.db.begin().await?;
+    // Under the account lock, like every change of the device set: a device being unlinked
+    // either answers before the unlink (which then drops the approval, api/devices.rs) or finds
+    // itself gone. Without it, an approval sent while the device was being removed could commit
+    // after the removal and let a new device in.
+    let locked = sqlx::query("SELECT id FROM accounts WHERE id = ? FOR UPDATE")
+        .bind(&p.account)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if locked.is_none() || !device_still_linked(&mut tx, &p).await? {
+        return Err(crate::error::unauthorized("missing or invalid token"));
+    }
     let res = sqlx::query!(
         "UPDATE login_requests SET status = ?
          WHERE id = ? AND account_id = ? AND status = ? AND expires_at >= ?",
@@ -471,11 +495,12 @@ pub async fn answer_login_request(
         LOGIN_PENDING,
         crate::now_millis()
     )
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(not_found("no such login request"));
     }
+    tx.commit().await?;
     // Other devices drop the prompt.
     st.hub
         .send_event(&p.account, p.device, &json!({"kind": "login_request"}));

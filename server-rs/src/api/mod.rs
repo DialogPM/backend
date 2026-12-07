@@ -303,6 +303,39 @@ pub fn router(st: AppState) -> Router {
 /// unbuffered (no retry) and the handler applies its own limit, like the Go server.
 const MAX_RETRY_BODY: u64 = 4 << 20;
 
+/// Memory all the retry buffers together may hold, in KiB (256 MiB). They are filled before
+/// anything is known about the sender: without a bound, a thousand connections each sending
+/// 4 MiB slowly would hold 4 GiB. A request that finds the budget spent is passed through
+/// unbuffered, like a large one: it works as before and is only not re-run after a deadlock.
+const RETRY_BUFFER_BUDGET_KIB: usize = 256 << 10;
+static RETRY_BUFFERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(RETRY_BUFFER_BUDGET_KIB)));
+
+/// What a request with this declared body does in `retry_deadlocks`.
+#[derive(Debug, PartialEq)]
+enum RetryBody {
+    /// No body: nothing to buffer, the request can be re-run as it is.
+    Empty,
+    /// A body of this many bytes, small enough to keep for a re-run.
+    Buffer(u64),
+    /// Too large or of unknown length: handed to the handler unread, no re-run.
+    PassThrough,
+}
+
+fn retry_body(method: &axum::http::Method, declared: Option<u64>, chunked: bool) -> RetryBody {
+    match declared {
+        Some(0) => RetryBody::Empty,
+        Some(n) if n <= MAX_RETRY_BODY => RetryBody::Buffer(n),
+        Some(_) => RetryBody::PassThrough,
+        // No Content-Length. Without a transfer encoding there is no body (GET and DELETE
+        // as every client sends them). With one, the length is unknown: never buffered,
+        // whatever the method.
+        None if chunked => RetryBody::PassThrough,
+        None if method == axum::http::Method::GET || method == axum::http::Method::DELETE => RetryBody::Empty,
+        None => RetryBody::PassThrough,
+    }
+}
+
 /// Re-runs a request whose transaction hit a MySQL deadlock (like the Go server's InTx),
 /// up to 3 attempts. Streaming uploads and the WebSocket are passed through unchanged.
 async fn retry_deadlocks(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -324,17 +357,30 @@ async fn retry_deadlocks(req: axum::extract::Request, next: axum::middleware::Ne
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    if !matches!(declared, Some(n) if n <= MAX_RETRY_BODY) && req.method() != axum::http::Method::GET && req.method() != axum::http::Method::DELETE {
-        return next.run(req).await;
-    }
+    let chunked = req.headers().contains_key(axum::http::header::TRANSFER_ENCODING);
+    let (len, _held) = match retry_body(req.method(), declared, chunked) {
+        RetryBody::PassThrough => return next.run(req).await,
+        RetryBody::Empty => (0, None),
+        RetryBody::Buffer(n) => {
+            let kib = (n / 1024 + 1) as u32;
+            match RETRY_BUFFERS.clone().try_acquire_many_owned(kib) {
+                Ok(permit) => (n, Some(permit)),
+                Err(_) => return next.run(req).await,
+            }
+        }
+    };
     let (parts, body) = req.into_parts();
-    // Read before the handler authenticates: the deadline (for the declared length) keeps a
-    // slow sender from holding the buffer.
-    let deadline = crate::validate::body_read_timeout(declared.unwrap_or(0));
-    let bytes = match tokio::time::timeout(deadline, axum::body::to_bytes(body, MAX_RETRY_BODY as usize)).await {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return crate::error::bad_request("could not read request body").into_response(),
-        Err(_) => return crate::validate::body_timeout().into_response(),
+    let bytes = if len == 0 {
+        bytes::Bytes::new()
+    } else {
+        // Read before the handler authenticates: the deadline (for the declared length) keeps
+        // a slow sender from holding the buffer, and `_held` bounds all of them together.
+        let deadline = crate::validate::body_read_timeout(len);
+        match tokio::time::timeout(deadline, axum::body::to_bytes(body, len as usize)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return crate::error::bad_request("could not read request body").into_response(),
+            Err(_) => return crate::validate::body_timeout().into_response(),
+        }
     };
     let mut attempt = 0;
     loop {
@@ -491,5 +537,40 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
         assert!(body.is_empty());
+    }
+
+    #[test]
+    fn only_small_bodies_of_known_length_are_buffered_for_a_retry() {
+        use axum::http::Method;
+        // Requests without a body are re-run as they are.
+        assert_eq!(retry_body(&Method::GET, None, false), RetryBody::Empty);
+        assert_eq!(retry_body(&Method::DELETE, None, false), RetryBody::Empty);
+        assert_eq!(retry_body(&Method::POST, Some(0), false), RetryBody::Empty);
+        // A declared length up to the limit is buffered, whatever the method.
+        assert_eq!(retry_body(&Method::PUT, Some(1), false), RetryBody::Buffer(1));
+        assert_eq!(retry_body(&Method::POST, Some(MAX_RETRY_BODY), false), RetryBody::Buffer(MAX_RETRY_BODY));
+        assert_eq!(retry_body(&Method::GET, Some(100), false), RetryBody::Buffer(100));
+        // Above it, and whenever the length is unknown, the handler reads it under its own limit.
+        assert_eq!(retry_body(&Method::POST, Some(MAX_RETRY_BODY + 1), false), RetryBody::PassThrough);
+        assert_eq!(retry_body(&Method::POST, None, false), RetryBody::PassThrough);
+        // A GET or DELETE with a chunked body used to be read into memory before authentication.
+        assert_eq!(retry_body(&Method::GET, None, true), RetryBody::PassThrough);
+        assert_eq!(retry_body(&Method::DELETE, None, true), RetryBody::PassThrough);
+        assert_eq!(retry_body(&Method::POST, None, true), RetryBody::PassThrough);
+    }
+
+    #[test]
+    fn the_retry_buffers_have_one_budget() {
+        let sem = tokio::sync::Semaphore::new(RETRY_BUFFER_BUDGET_KIB);
+        let per_request = (MAX_RETRY_BODY / 1024 + 1) as u32;
+        let mut held = Vec::new();
+        while let Ok(p) = sem.try_acquire_many(per_request) {
+            held.push(p);
+        }
+        // 256 MiB of budget: 63 full-size buffers, not one per connection.
+        assert_eq!(held.len(), RETRY_BUFFER_BUDGET_KIB / per_request as usize);
+        assert!(held.len() < 70);
+        drop(held.pop());
+        assert!(sem.try_acquire_many(per_request).is_ok());
     }
 }

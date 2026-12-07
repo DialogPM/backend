@@ -265,6 +265,15 @@ fn public_json(r: &MySqlRow) -> Value {
 }
 
 const BOT_COLUMNS: &str = "id, owner_account_id, username, name, about, commands, disabled_at, created_at";
+/// Selected next to BOT_COLUMNS from `bots`: when the bot's owner was banned (NULL: is not).
+const OWNER_BANNED: &str = "(SELECT a.banned_at FROM accounts a WHERE a.id = bots.owner_account_id) AS owner_banned_at";
+
+/// A bot is off while an admin has it disabled or while its owner is banned: for its script,
+/// for the people who would write to it, and in what they are told about it. `r` is a row
+/// selected with BOT_COLUMNS and OWNER_BANNED.
+fn is_off(r: &MySqlRow) -> bool {
+    r.opt_i64("disabled_at").is_some() || r.opt_i64("owner_banned_at").is_some()
+}
 
 // ---------------------------------------------------------------------------------------
 // Owner API (the account that creates bots).
@@ -287,18 +296,22 @@ async fn username_free(tx: &mut Transaction<'_, MySql>, username: &str) -> Resul
     if super::username::alias_owner(tx, username).await?.is_some() {
         return Ok(false);
     }
-    let taken = sqlx::query("SELECT 1 FROM accounts WHERE username = ? UNION ALL SELECT 1 FROM username_reservations WHERE username = ? AND expires_at >= ?")
-        .bind(username)
+    // Locking reads: an account taking the same name at the same moment is seen, or waits.
+    if sqlx::query("SELECT id FROM accounts WHERE username = ? FOR UPDATE").bind(username).fetch_optional(&mut **tx).await?.is_some() {
+        return Ok(false);
+    }
+    let reserved = sqlx::query("SELECT username FROM username_reservations WHERE username = ? AND expires_at >= ? FOR UPDATE")
         .bind(username)
         .bind(crate::now_millis())
         .fetch_optional(&mut **tx)
         .await?;
-    Ok(taken.is_none())
+    Ok(reserved.is_none())
 }
 
 /// Whether a bot holds `username` (accounts cannot take a bot's name).
 pub async fn username_is_bot(tx: &mut Transaction<'_, MySql>, username: &str) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query("SELECT 1 FROM bots WHERE username = ?").bind(username).fetch_optional(&mut **tx).await?.is_some())
+    // A locking read, so a bot created with this name at the same moment is seen, or waits.
+    Ok(sqlx::query("SELECT id FROM bots WHERE username = ? FOR UPDATE").bind(username).fetch_optional(&mut **tx).await?.is_some())
 }
 
 fn owner_json(r: &MySqlRow, chats: i64) -> Value {
@@ -361,6 +374,7 @@ pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> Api
 
 /// GET /v1/bots -> {"bots": [...]}: the caller's bots.
 pub async fn list(State(st): State<AppState>, p: Principal) -> ApiResult {
+    // nosemgrep: dialog-sql-built-with-format -- only a constant column list is joined in
     let rows = sqlx::query(&format!(
         "SELECT {BOT_COLUMNS}, (SELECT COUNT(*) FROM bot_chats c WHERE c.bot_id = bots.id AND c.active = 1) AS chats
          FROM bots WHERE owner_account_id = ? ORDER BY created_at, id"
@@ -404,6 +418,7 @@ pub async fn update(State(st): State<AppState>, p: Principal, Path(id): Path<Str
     if let Some(commands) = req.commands {
         set_commands(&st, &id, commands).await?;
     }
+    // nosemgrep: dialog-sql-built-with-format -- only a constant column list is joined in
     let r = sqlx::query(&format!(
         "SELECT {BOT_COLUMNS}, (SELECT COUNT(*) FROM bot_chats c WHERE c.bot_id = bots.id AND c.active = 1) AS chats FROM bots WHERE id = ?"
     ))
@@ -482,7 +497,8 @@ pub async fn owner_send(State(st): State<AppState>, p: Principal, Path(id): Path
 
 async fn bot_row(st: &AppState, id: &str) -> Result<MySqlRow, ApiError> {
     let id = path_uuid("id", id)?;
-    sqlx::query(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id = ?"))
+    // nosemgrep: dialog-sql-built-with-format -- only a constant column list is joined in
+    sqlx::query(&format!("SELECT {BOT_COLUMNS}, {OWNER_BANNED} FROM bots WHERE id = ?"))
         .bind(&id)
         .fetch_optional(&st.db)
         .await?
@@ -507,7 +523,7 @@ async fn info_reply(st: &AppState, p: &Principal, r: &MySqlRow) -> ApiResult {
     let mut v = public_json(r);
     v["state"] = chat_state(st, &r.string("id"), &p.account).await?.into();
     v["mine"] = (r.string("owner_account_id") == p.account).into();
-    v["disabled"] = r.opt_i64("disabled_at").is_some().into();
+    v["disabled"] = is_off(r).into();
     Ok(reply(StatusCode::OK, v))
 }
 
@@ -524,7 +540,8 @@ pub async fn by_username(State(st): State<AppState>, p: Principal, Path(username
     if !ok {
         return Err(not_found("unknown bot"));
     }
-    let r = sqlx::query(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE username = ?"))
+    // nosemgrep: dialog-sql-built-with-format -- only a constant column list is joined in
+    let r = sqlx::query(&format!("SELECT {BOT_COLUMNS}, {OWNER_BANNED} FROM bots WHERE username = ?"))
         .bind(&u)
         .fetch_optional(&st.db)
         .await?
@@ -585,7 +602,7 @@ pub async fn start(State(st): State<AppState>, p: Principal, Path(id): Path<Stri
     st.rate_limit(&format!("bot-msg:{}", p.account), st.limits.bot_message_account)?;
     let r = bot_row(&st, &id).await?;
     let bot = r.string("id");
-    if r.opt_i64("disabled_at").is_some() {
+    if is_off(&r) {
         return Err(forbidden("this bot is disabled").with("reason", "bot_disabled"));
     }
     let now = crate::now_millis();
@@ -651,14 +668,17 @@ pub async fn send_to_bot(State(st): State<AppState>, p: Principal, Path(id): Pat
     };
     let r = bot_row(&st, &id).await?;
     let bot = r.string("id");
-    if r.opt_i64("disabled_at").is_some() {
+    if is_off(&r) {
         return Err(forbidden("this bot is disabled").with("reason", "bot_disabled"));
     }
     match chat_id(&st, &bot, &p.account).await? {
         Some((chat, true)) => {
-            let seen = sqlx::query("SELECT 1 FROM bot_updates WHERE bot_id = ? AND message_id = ? AND kind = 'message'")
+            // Within the caller's own chat: another account repeating the id does not make
+            // this message look already sent (nor learn that the id exists).
+            let seen = sqlx::query("SELECT 1 FROM bot_updates WHERE bot_id = ? AND message_id = ? AND chat_id = ? AND kind = 'message'")
                 .bind(&bot)
                 .bind(&message_id)
+                .bind(&chat)
                 .fetch_optional(&st.db)
                 .await?;
             if seen.is_none() {
@@ -692,7 +712,7 @@ pub async fn callback(State(st): State<AppState>, p: Principal, Path(id): Path<S
     }
     let r = bot_row(&st, &id).await?;
     let bot = r.string("id");
-    if r.opt_i64("disabled_at").is_some() {
+    if is_off(&r) {
         return Err(forbidden("this bot is disabled").with("reason", "bot_disabled"));
     }
     match chat_id(&st, &bot, &p.account).await? {
@@ -709,6 +729,38 @@ pub async fn callback(State(st): State<AppState>, p: Principal, Path(id): Path<S
 // Bot API (the bot's script, authenticated by the token in the path).
 
 static WAKERS: LazyLock<Mutex<HashMap<String, Arc<Notify>>>> = LazyLock::new(Default::default);
+
+/// getUpdates calls waiting at once for one bot. A script polls with one; a second covers a
+/// restart whose old request the server has not seen close yet.
+const MAX_CONCURRENT_POLLS: usize = 2;
+static POLLS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+
+/// One getUpdates in progress; released when dropped (also when the caller goes away).
+struct PollSlot(String);
+
+impl PollSlot {
+    fn acquire(bot: &str) -> Option<PollSlot> {
+        let mut m = POLLS.lock().unwrap();
+        let n = m.entry(bot.to_string()).or_insert(0);
+        if *n >= MAX_CONCURRENT_POLLS {
+            return None;
+        }
+        *n += 1;
+        Some(PollSlot(bot.to_string()))
+    }
+}
+
+impl Drop for PollSlot {
+    fn drop(&mut self) {
+        let mut m = POLLS.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
 
 fn waker(bot: &str) -> Arc<Notify> {
     WAKERS.lock().unwrap().entry(bot.to_string()).or_default().clone()
@@ -787,19 +839,27 @@ impl Params {
 
 /// The bot of `token`; 401 for anything else (bad tokens are limited per address).
 async fn authenticate(st: &AppState, token: &str, ip: &str) -> Result<MySqlRow, ApiError> {
+    // An address that used up its bad tokens is refused before the database is asked.
+    let guesses = format!("bot-token:ip:{ip}");
+    if let Some(wait) = st.limiter.exhausted(&guesses, st.limits.bot_token_ip) {
+        crate::metrics::rate_limited(&guesses);
+        return Err(crate::error::rate_limited(wait));
+    }
     let row = if ids::valid_token_format(token) {
-        sqlx::query(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE token_hash = ?"))
-            .bind(ids::hash_token(token))
+        // nosemgrep: dialog-sql-built-with-format -- only a constant column list is joined in
+        sqlx::query(&format!("SELECT {BOT_COLUMNS}, {OWNER_BANNED} FROM bots WHERE token_hash = ?"))
+        .bind(ids::hash_token(token))
             .fetch_optional(&st.db)
             .await?
     } else {
         None
     };
     match row {
-        Some(r) if r.opt_i64("disabled_at").is_some() => Err(forbidden("this bot is disabled").with("reason", "bot_disabled")),
+        // Disabled by an admin, or its owner is banned: the script is refused either way.
+        Some(r) if is_off(&r) => Err(forbidden("this bot is disabled").with("reason", "bot_disabled")),
         Some(r) => Ok(r),
         None => {
-            st.rate_limit(&format!("bot-token:ip:{ip}"), st.limits.bot_token_ip)?;
+            st.rate_limit(&guesses, st.limits.bot_token_ip)?;
             Err(unauthorized("invalid bot token"))
         }
     }
@@ -818,6 +878,19 @@ pub async fn bot_api(
     let bot = authenticate(&st, &token, &ip).await?;
     let id = bot.string("id");
     let method = method.to_ascii_lowercase();
+    st.rate_limit(&format!("bot-api:{id}"), st.limits.bot_api)?;
+    // A picture is up to 10 MiB to read and store: its own budget and one of the owner's
+    // upload slots are taken before the body is read (the message limits come after it,
+    // with the chat).
+    let _upload = if method == "sendphoto" {
+        st.rate_limit(&format!("bot-photo:{id}"), st.limits.bot_photo)?;
+        let owner = bot.string("owner_account_id");
+        Some(st.uploads.acquire(&owner, super::attachments::MAX_CONCURRENT_UPLOADS).ok_or_else(|| {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many uploads in progress")
+        })?)
+    } else {
+        None
+    };
     // sendPhoto with the picture itself as the body (Content-Type: image/…): the other
     // parameters are then in the query string.
     let raw_photo = method == "sendphoto"
@@ -864,6 +937,7 @@ async fn send_message(st: &AppState, bot: &str, params: &Params) -> ApiResult {
     let text = message_text(&params.str("text").ok_or_else(|| bad_request("text is required"))?)?;
     let buttons = buttons_of(params)?;
     let account = chat_account(st, bot, &chat).await?;
+    admit_send(st, bot, &chat).await?;
     deliver_bot_message(st, bot, &chat, &account, &text, None, &buttons, params).await
 }
 
@@ -882,9 +956,16 @@ async fn send_photo(st: &AppState, bot: &str, owner: &str, params: &Params, byte
     if bytes.len() > MAX_PHOTO_BYTES {
         return Err(too_large("photo exceeds 10 MiB"));
     }
+    // The server's own attachment limit (an admin setting) applies to bots too.
+    if bytes.len() as i64 > st.settings.get().attachment_max_bytes {
+        return Err(too_large("photo exceeds the server's attachment limit"));
+    }
     let mime = photo_mime(&bytes).ok_or_else(|| bad_request("photo must be a JPEG, PNG, GIF or WebP image"))?;
-    // Before anything is stored: the chat must be one the bot may write to.
+    // Before anything is stored: the chat must be one the bot may write to, and the message
+    // one it may send now. Refused after the upload, the picture would stay in storage with
+    // no message pointing to it.
     let account = chat_account(st, bot, &chat).await?;
+    admit_send(st, bot, &chat).await?;
     let size = bytes.len() as i64;
 
     let mut tx = st.db.begin().await?;
@@ -952,8 +1033,6 @@ async fn deliver_bot_message(
     params: &Params,
 ) -> ApiResult {
     let silent = params.flag("silent") || params.flag("disable_notification");
-    st.rate_limit(&format!("bot-send:{bot}"), st.limits.bot_send)?;
-    st.rate_limit(&format!("bot-send:{bot}:{chat}"), st.limits.bot_send_chat)?;
 
     let now = crate::now_millis();
     let message_id = ids::new_uuid();
@@ -986,6 +1065,41 @@ async fn deliver_bot_message(
     ok(json!({"message_id": message_id, "date": now / 1000, "chat": {"id": chat}}))
 }
 
+/// What every message of a bot passes before `deliver_bot_message`, and before a picture is
+/// stored: the bot is on, and within its limits (all its sends, and those to this chat).
+async fn admit_send(st: &AppState, bot: &str, chat: &str) -> Result<(), ApiError> {
+    require_enabled(st, bot).await?;
+    st.rate_limit(&format!("bot-send:{bot}"), st.limits.bot_send)?;
+    st.rate_limit(&format!("bot-send:{bot}:{chat}"), st.limits.bot_send_chat)?;
+    Ok(())
+}
+
+/// Wakes the getUpdates requests waiting for the bots of `account` (it was just banned): they
+/// end with 403 now instead of holding their connections until the poll times out.
+pub async fn wake_owner(st: &AppState, account: &str) {
+    match sqlx::query("SELECT id FROM bots WHERE owner_account_id = ?").bind(account).fetch_all(&st.db).await {
+        Ok(rows) => rows.iter().for_each(|r| wake(&r.string("id"))),
+        Err(e) => tracing::warn!(error = %e, "wake the bots of a banned account failed"),
+    }
+}
+
+/// 403 `bot_disabled` for a bot an admin disabled or whose owner is banned: the Bot API and
+/// the owner's own "test message" both pass it (`admit_send`), so a disabled bot cannot write
+/// to its subscribers through either.
+async fn require_enabled(st: &AppState, bot: &str) -> Result<(), ApiError> {
+    let row = sqlx::query("SELECT b.disabled_at, a.banned_at FROM bots b JOIN accounts a ON a.id = b.owner_account_id WHERE b.id = ?")
+        .bind(bot)
+        .fetch_optional(&st.db)
+        .await?;
+    match row {
+        None => Err(not_found("unknown bot")),
+        Some(r) if r.opt_i64("disabled_at").is_some() || r.opt_i64("banned_at").is_some() => {
+            Err(forbidden("this bot is disabled").with("reason", "bot_disabled"))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 fn update_json(r: &MySqlRow) -> Value {
     let chat = json!({"id": r.string("chat_id")});
     let id = r.i64("update_id");
@@ -1014,6 +1128,10 @@ async fn get_updates(st: &AppState, bot: &str, params: &Params) -> ApiResult {
     let offset = params.int("offset", 0, 0, i64::MAX)?;
     let limit = params.int("limit", 100, 1, 100)?;
     let timeout = params.int("timeout", 0, 0, MAX_POLL_SECONDS)?;
+    // Like Telegram: one script collects a bot's updates. More requests waiting at once would
+    // each hold a connection for up to 50 s and all query again at every new update.
+    let _slot = PollSlot::acquire(bot)
+        .ok_or_else(|| crate::error::conflict("another getUpdates request of this bot is already waiting").with("reason", "poll_conflict"))?;
     if offset > 0 {
         sqlx::query("DELETE FROM bot_updates WHERE bot_id = ? AND update_id < ?").bind(bot).bind(offset).execute(&st.db).await?;
     }
@@ -1030,11 +1148,16 @@ async fn get_updates(st: &AppState, bot: &str, params: &Params) -> ApiResult {
             .fetch_all(&st.db)
             .await;
         match rows {
-            Err(e) => break Err(e),
+            Err(e) => break Err(ApiError::from(e)),
             Ok(rows) if !rows.is_empty() => break Ok(rows),
             Ok(rows) => {
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
                     break Ok(rows);
+                }
+                // Woken: by a new update, or because the bot was disabled or its owner banned
+                // while this request waited.
+                if let Err(e) = require_enabled(st, bot).await {
+                    break Err(e);
                 }
             }
         }
@@ -1052,19 +1175,32 @@ pub async fn cleanup(st: &AppState) -> Result<u64, sqlx::Error> {
         .execute(&st.db)
         .await?
         .rows_affected();
-    let heavy = sqlx::query("SELECT bot_id, COUNT(*) AS n, MAX(update_id) AS newest FROM bot_updates GROUP BY bot_id HAVING COUNT(*) > ?")
+    let heavy = sqlx::query("SELECT bot_id FROM bot_updates GROUP BY bot_id HAVING COUNT(*) > ?")
         .bind(MAX_PENDING_UPDATES)
         .fetch_all(&st.db)
         .await?;
     for r in &heavy {
-        n += sqlx::query("DELETE FROM bot_updates WHERE bot_id = ? AND update_id <= ?")
-            .bind(r.string("bot_id"))
-            .bind(r.i64("newest") - MAX_PENDING_UPDATES)
-            .execute(&st.db)
-            .await?
-            .rows_affected();
+        n += prune_overflow(&st.db, &r.string("bot_id"), MAX_PENDING_UPDATES).await?;
     }
     Ok(n)
+}
+
+/// Deletes all but the newest `keep` updates of `bot`. update_id counts the updates of every
+/// bot together, so the cut is the id of this bot's own `keep`-th newest row, not an offset
+/// from its newest id.
+async fn prune_overflow(db: &sqlx::MySqlPool, bot: &str, keep: i64) -> Result<u64, sqlx::Error> {
+    let cut = sqlx::query("SELECT CAST(update_id AS SIGNED) AS update_id FROM bot_updates WHERE bot_id = ? ORDER BY update_id DESC LIMIT 1 OFFSET ?")
+        .bind(bot)
+        .bind(keep)
+        .fetch_optional(db)
+        .await?;
+    let Some(cut) = cut else { return Ok(0) };
+    Ok(sqlx::query("DELETE FROM bot_updates WHERE bot_id = ? AND update_id <= ?")
+        .bind(bot)
+        .bind(cut.i64("update_id"))
+        .execute(db)
+        .await?
+        .rows_affected())
 }
 
 #[cfg(test)]

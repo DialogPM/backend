@@ -70,6 +70,11 @@ pub struct Config {
 
     /// e.g. "X-Forwarded-For" or "X-Real-IP"; empty = use the peer address.
     pub trusted_proxy_header: String,
+    /// Address blocks the trusted proxy header is believed from (CHATAPP_TRUSTED_PROXIES,
+    /// comma-separated addresses or CIDR blocks). Empty: local addresses only (loopback,
+    /// private, link-local), which is where a reverse proxy of the same host or container
+    /// network connects from.
+    pub trusted_proxies: Vec<crate::state::Cidr>,
     /// CSV of address ranges and countries (geoip.rs) for the per-country totals of the
     /// admin statistics; empty = no country statistics.
     pub geoip_db: String,
@@ -116,7 +121,7 @@ impl Default for Config {
             registration_pow_bits: 20,
             username_reservation_days: 30,
             username_alias_limit: 3,
-            sms_provider: "log".into(),
+            sms_provider: "none".into(),
             twilio_account_sid: String::new(),
             twilio_auth_token: String::new(),
             twilio_from: String::new(),
@@ -131,6 +136,7 @@ impl Default for Config {
             turn_credential_ttl: Duration::from_secs(3600),
             stun_urls: Vec::new(),
             trusted_proxy_header: String::new(),
+            trusted_proxies: Vec::new(),
             geoip_db: String::new(),
             max_connections: 10_000,
             log_level: "info".into(),
@@ -264,6 +270,14 @@ impl Config {
         string!("CHATAPP_APNS_TOPIC", c.apns_topic);
         boolean!("CHATAPP_APNS_SANDBOX", c.apns_sandbox);
         string!("CHATAPP_TRUSTED_PROXY_HEADER", c.trusted_proxy_header);
+        if let Some(v) = get("CHATAPP_TRUSTED_PROXIES") {
+            for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                match crate::state::Cidr::parse(part) {
+                    Some(c2) => c.trusted_proxies.push(c2),
+                    None => errs.push(format!("CHATAPP_TRUSTED_PROXIES: {part:?} is not an address or a CIDR block")),
+                }
+            }
+        }
         string!("CHATAPP_GEOIP_DB", c.geoip_db);
         integer!("CHATAPP_MAX_CONNECTIONS", c.max_connections, 16, 1_000_000);
         if let Some(v) = lookup("CHATAPP_TURN_URLS") {

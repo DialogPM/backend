@@ -398,6 +398,7 @@ struct CreateGroupRequest {
 }
 
 pub async fn create_group(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
+    st.rate_limit(&format!("group-create:acct:{}", p.account), st.limits.group_create_account)?;
     let req: CreateGroupRequest = parse_json(body, MAX_JSON_BODY).await?;
     validate_metadata(&req.metadata)?;
     optional_attachment_id("avatar_id", req.avatar_id.as_deref())?;

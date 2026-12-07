@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Dialog relay server (Rust port of server/)"
+publish = false
 
 # Standalone for now: not a member of the client workspace.
 [workspace]
@@ -41,7 +42,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # http2: APNs accepts HTTP/2 only (negotiated with ALPN).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2"] }
-rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustls-tls"] }
+rust-s3 = { version = "0.39", default-features = false, features = ["tokio-rustls-tls-ring"] }
 jsonwebtoken = "9"
 tempfile = "3"
 thiserror = "2"

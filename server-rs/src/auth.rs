@@ -14,6 +14,9 @@ use crate::state::AppState;
 pub struct Principal {
     pub account: String,
     pub device: i64,
+    /// Hash of the token that authenticated the request (the WebSocket checks it again once
+    /// the socket is registered).
+    pub token_hash: Vec<u8>,
 }
 
 const LAST_SEEN_UPDATE_INTERVAL: i64 = 60_000; // ms
@@ -90,6 +93,7 @@ impl FromRequestParts<AppState> for Principal {
         let p = Principal {
             account: row.account_id,
             device: row.device_id,
+            token_hash: hash.to_vec(),
         };
         st.rate_limit(
             &format!("dev:{}:{}", p.account, p.device),

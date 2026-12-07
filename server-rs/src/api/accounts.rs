@@ -545,6 +545,8 @@ pub async fn recover(
     }
 
     let (device_id, token, old_devices) = crate::db::retry_tx(|| recover_tx(&st, &acct.id, &req, &kdf, device)).await?;
+    // A socket of an old device that registered while the recovery was in its transaction.
+    st.hub.close_unauthorized(&acct.id).await;
     // Links approved by the devices that were just removed.
     st.prov.revoke(&acct.id, None);
     info!(account = %acct.id, removed_devices = old_devices.len(), "account recovered");
@@ -957,6 +959,8 @@ pub(crate) async fn delete_account_data(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // A link approved moments before still holds the account's keys for the new device.
+    st.prov.revoke(account, None);
     st.hub.close_account(
         account,
         &json!({"kind": "account_deleted"}),
@@ -986,7 +990,13 @@ struct PhoneRequest {
     phone: String,
 }
 
-pub async fn set_phone(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
+pub async fn set_phone(
+    State(st): State<AppState>,
+    p: Principal,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult {
     let Some(sms) = st.sms.clone() else {
         return Err(forbidden("phone verification is disabled on this server"));
     };
@@ -995,8 +1005,14 @@ pub async fn set_phone(State(st): State<AppState>, p: Principal, body: Body) -> 
         return Err(bad_request("phone must be in E.164 format"));
     }
     st.rate_limit(&format!("phone:acct:{}", p.account), st.limits.phone_code)?;
+    // Per address too: the per-account limit alone lets many accounts of one sender add up.
+    st.rate_limit(&format!("phone:ip:{}", st.client_ip(&headers, peer)), st.limits.phone_ip)?;
     // Also per destination: many accounts must not be able to flood one phone with SMS.
     st.rate_limit(&format!("phone:num:{}", req.phone), st.limits.phone_number)?;
+    // And the whole server per day: every SMS costs money, and numbers that pay the sender
+    // for each one received ("SMS pumping") are what the limits above cannot tell apart.
+    // Last, so that requests the other limits refuse do not use it up.
+    st.rate_limit("sms:day", st.limits.sms_daily)?;
     let code = ids::new_numeric_code(6);
     sqlx::query!(
         "INSERT INTO phone_codes (account_id, phone, code_hash, attempts, expires_at)

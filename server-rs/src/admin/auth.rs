@@ -165,7 +165,7 @@ impl Verifier {
         }
         let idx = found.ok_or(Reject::UnknownKey)?;
         let ts: i64 = h.timestamp.parse().map_err(|_| Reject::BadHeaders)?;
-        if (now_ms - ts).abs() > MAX_SKEW_MS {
+        if now_ms.abs_diff(ts) > MAX_SKEW_MS as u64 {
             return Err(Reject::StaleTimestamp);
         }
         Ok((idx, pk, sig))

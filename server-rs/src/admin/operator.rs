@@ -43,7 +43,7 @@ impl Signed {
 }
 
 fn recent(ms: i64, name: &str) -> Result<(), ApiError> {
-    if (ms - crate::now_millis()).abs() > operator::MAX_SKEW_MS {
+    if ms.abs_diff(crate::now_millis()) > operator::MAX_SKEW_MS as u64 {
         return Err(bad_request(format!("{name} must be the current time (check the clock of this computer)")));
     }
     Ok(())

@@ -43,7 +43,7 @@ pub const MAX_AVATAR_BYTES: i64 = 8 << 20;
 
 /// Uploads one account may stream at the same time (each holds a connection and up to 32 MiB
 /// of memory or a temporary file). Clients upload the attachments of a message one by one.
-const MAX_CONCURRENT_UPLOADS: usize = 8;
+pub(crate) const MAX_CONCURRENT_UPLOADS: usize = 8;
 
 /// Uploads in progress per account.
 #[derive(Default)]

@@ -54,10 +54,6 @@ enum OutMsg {
         text: String,
         envelope_id: Option<String>,
     },
-    Close {
-        code: u16,
-        reason: String,
-    },
 }
 
 /// Handle to one device socket, shared with the hub.
@@ -66,6 +62,8 @@ struct ConnHandle {
     id: u64,
     account: String,
     device: i64,
+    /// Hash of the token the socket was opened with.
+    token_hash: Arc<Vec<u8>>,
     /// The user is at this device (not idle, app in the foreground). An account shows online
     /// only while one of its connected devices is active.
     active: Arc<AtomicBool>,
@@ -78,6 +76,8 @@ struct ConnHandle {
 struct CloseSignal {
     requested: AtomicBool,
     reason: Mutex<Option<(u16, String)>>,
+    /// One last frame to write before the close (the event that says why).
+    last: Mutex<Option<String>>,
     notify: Notify,
 }
 
@@ -93,17 +93,28 @@ impl ConnHandle {
                         envelope_id: Some(_),
                         ..
                     } => self.resync.notify_one(),
-                    OutMsg::Close { code, reason } => self.request_close(code, reason),
                     _ => {}
                 }
             }
         }
     }
 
-    /// Asks the writer to close the socket with `code` (first request wins).
+    /// Asks the writer to close the socket with `code` (first request wins). The frames still
+    /// waiting in the buffer are not written.
     fn request_close(&self, code: u16, reason: String) {
-        if !self.closing.requested.swap(true, Ordering::SeqCst) {
-            *self.closing.reason.lock().unwrap() = Some((code, reason));
+        self.request_close_after(None, code, reason);
+    }
+
+    /// Like `request_close`, with one frame (`last`) written right before the close.
+    fn request_close_after(&self, last: Option<String>, code: u16, reason: String) {
+        // The reason is stored under its lock before the flag is seen set by the writer.
+        {
+            let mut slot = self.closing.reason.lock().unwrap();
+            if !self.closing.requested.load(Ordering::SeqCst) {
+                *slot = Some((code, reason));
+                *self.closing.last.lock().unwrap() = last;
+                self.closing.requested.store(true, Ordering::SeqCst);
+            }
         }
         self.closing.notify.notify_waiters();
         self.closing.notify.notify_one();
@@ -593,28 +604,34 @@ impl Hub {
         }
     }
 
-    /// Closes the socket of a removed device (after flushing pending frames).
+    /// Closes the socket of a removed device at once: what is still buffered for it (up to
+    /// `SEND_BUFFER` frames) and the rest of its queue are not written to a device that no
+    /// longer belongs to the account.
     pub fn close_device(&self, account: &str, device: i64, reason: &str) {
         if let Some(h) = self.get(account, device) {
-            h.enqueue(OutMsg::Close {
-                code: STATUS_DEVICE_REMOVED,
-                reason: reason.into(),
-            });
+            h.request_close(STATUS_DEVICE_REMOVED, reason.into());
         }
     }
 
-    /// Sends `event` to every socket of the account and then closes them.
+    /// Writes `event` on every socket of the account and closes them, ahead of what is buffered.
     pub fn close_account(&self, account: &str, event: &Value, reason: &str) {
         let frame = event_frame(event);
+        // Not through the buffer: behind up to `SEND_BUFFER` frames the close would come late,
+        // or not at all on a socket that reads slowly.
         for h in self.account_sockets(account) {
-            h.enqueue(OutMsg::Data {
-                text: frame.clone(),
-                envelope_id: None,
-            });
-            h.enqueue(OutMsg::Close {
-                code: STATUS_DEVICE_REMOVED,
-                reason: reason.into(),
-            });
+            h.request_close_after(Some(frame.clone()), STATUS_DEVICE_REMOVED, reason.into());
+        }
+    }
+
+    /// Closes the sockets of the account whose token is no longer the one of their device.
+    /// Called after a change that replaced the account's devices was committed: a socket that
+    /// registered while that change was still in its transaction was authorized by the old
+    /// rows, and `close_device` ran before it existed.
+    pub async fn close_unauthorized(&self, account: &str) {
+        for h in self.account_sockets(account) {
+            if !still_authorized(&self.db, &h.account, h.device, &h.token_hash).await {
+                h.request_close(STATUS_DEVICE_REMOVED, "device removed".into());
+            }
         }
     }
 
@@ -653,6 +670,7 @@ impl Hub {
         socket: WebSocket,
         account: String,
         device: i64,
+        token_hash: Vec<u8>,
         privacy_nobody: bool,
         active: bool,
     ) {
@@ -661,6 +679,7 @@ impl Hub {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             account,
             device,
+            token_hash: Arc::new(token_hash),
             active: Arc::new(AtomicBool::new(active)),
             tx,
             resync: Arc::new(Notify::new()),
@@ -675,6 +694,12 @@ impl Hub {
                 })))
                 .await;
             return;
+        }
+        // The token was checked before the upgrade. A device removed in between was not yet in
+        // the hub when its sockets were closed, so it is checked again now that it is: from here
+        // on `close_device` and `close_account` find this socket.
+        if !still_authorized(&self.db, &h.account, h.device, &h.token_hash).await {
+            h.request_close(STATUS_DEVICE_REMOVED, "device removed".into());
         }
         // Always unregister, even if the connection task panics (Go: defer unregister).
         let run = AssertUnwindSafe(self.clone().run_conn(h.clone(), sink, stream, rx)).catch_unwind();
@@ -911,7 +936,47 @@ async fn close(sink: &mut Sink, code: u16, reason: String) {
     .await;
 }
 
-/// Writes every queued envelope not yet written on this socket, oldest first.
+/// Whether the token the socket was opened with still belongs to this device of an account
+/// that is not banned. A database error does not close a socket that was just authenticated.
+async fn still_authorized(db: &MySqlPool, account: &str, device: i64, token_hash: &[u8]) -> bool {
+    let r = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM devices d JOIN accounts a ON a.id = d.account_id
+         WHERE d.account_id = ? AND d.device_id = ? AND d.token_hash = ? AND a.banned_at IS NULL",
+    )
+    .bind(account)
+    .bind(device)
+    .bind(token_hash)
+    .fetch_optional(db)
+    .await;
+    match r {
+        Ok(found) => found.is_some(),
+        Err(e) => {
+            warn!(error = %e, "websocket device check failed");
+            true
+        }
+    }
+}
+
+/// Writes the last frame of a requested close, if any, and the close itself.
+async fn finish(h: &ConnHandle, sink: &mut Sink) {
+    let (code, reason) = h
+        .closing
+        .reason
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or((STATUS_GOING_AWAY, String::new()));
+    let last = h.closing.last.lock().unwrap().take();
+    if let Some(text) = last {
+        if !write(sink, text).await {
+            return;
+        }
+    }
+    close(sink, code, reason).await;
+}
+
+/// Writes every queued envelope not yet written on this socket, oldest first. Stops as soon as
+/// the socket is asked to close (a removed device gets nothing more of the queue).
 async fn drain(
     hub: &Hub,
     h: &ConnHandle,
@@ -931,6 +996,9 @@ async fn drain(
         .map_err(|e| e.to_string())?;
         let n = batch.len() as i64;
         for (seq, env) in batch {
+            if h.closing.requested.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             after = seq;
             if sent.contains(&env.id) {
                 continue;
@@ -972,9 +1040,17 @@ async fn writer_loop(
     last_pong: Arc<AtomicI64>,
 ) {
     let mut sent: HashSet<String> = HashSet::new();
+    if h.closing.requested.load(Ordering::SeqCst) {
+        finish(&h, &mut sink).await;
+        return;
+    }
     if let Err(e) = drain(&hub, &h, &mut sink, &mut sent).await {
         warn!(error = %e, "websocket queue drain failed");
         close(&mut sink, STATUS_INTERNAL, "queue drain failed".into()).await;
+        return;
+    }
+    if h.closing.requested.load(Ordering::SeqCst) {
+        finish(&h, &mut sink).await;
         return;
     }
     if !write(&mut sink, r#"{"type":"queue_empty"}"#.into()).await {
@@ -985,14 +1061,7 @@ async fn writer_loop(
     let mut ping_sent_at: Option<i64> = None;
     loop {
         if h.closing.requested.load(Ordering::SeqCst) {
-            let (code, reason) = h
-                .closing
-                .reason
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or((STATUS_GOING_AWAY, String::new()));
-            close(&mut sink, code, reason).await;
+            finish(&h, &mut sink).await;
             return;
         }
         tokio::select! {
@@ -1000,10 +1069,6 @@ async fn writer_loop(
             m = rx.recv() => {
                 let Some(m) = m else { return };
                 match m {
-                    OutMsg::Close { code, reason } => {
-                        close(&mut sink, code, reason).await;
-                        return;
-                    }
                     OutMsg::Data { text, envelope_id } => {
                         if let Some(id) = envelope_id {
                             if sent.contains(&id) {

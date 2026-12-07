@@ -78,6 +78,51 @@ pub(crate) async fn reserve_released_username(
     )
     .execute(&mut **tx)
     .await?;
+    trim_reservations(tx, account).await?;
+    Ok(())
+}
+
+/// How many released names stay reserved for one account. Without a cap, an account changing
+/// its username in a loop would keep every name it touched out of reach for the whole period.
+pub(crate) const MAX_RESERVATIONS_PER_ACCOUNT: i64 = 5;
+
+/// Keeps only the latest reservations of `account` (the caller holds the account row).
+pub(crate) async fn trim_reservations(tx: &mut Transaction<'_, MySql>, account: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM username_reservations WHERE account_id = ? AND username NOT IN (
+           SELECT username FROM (
+             SELECT username FROM username_reservations WHERE account_id = ?
+             ORDER BY expires_at DESC, username LIMIT ?) kept)",
+    )
+    .bind(account)
+    .bind(account)
+    .bind(MAX_RESERVATIONS_PER_ACCOUNT)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Whether `name` was released recently by an account other than `account`. A locking read: it
+/// sees a reservation committed after this transaction started (the previous holder releasing
+/// the name at the same moment), which a plain read would miss.
+async fn reserved_for_another(tx: &mut Transaction<'_, MySql>, name: &str, account: &str) -> Result<bool, sqlx::Error> {
+    let row = sqlx::query("SELECT account_id FROM username_reservations WHERE username = ? AND expires_at >= ? FOR UPDATE")
+        .bind(name)
+        .bind(crate::now_millis())
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.is_some_and(|r| r.string("account_id") != account))
+}
+
+/// Uses up the reservation of a name `account` just took: its own, or an expired one. Never
+/// someone else's live reservation.
+async fn use_up_reservation(tx: &mut Transaction<'_, MySql>, name: &str, account: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM username_reservations WHERE username = ? AND (account_id = ? OR expires_at < ?)")
+        .bind(name)
+        .bind(account)
+        .bind(crate::now_millis())
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -87,6 +132,7 @@ pub async fn set_username(State(st): State<AppState>, p: Principal, body: Body) 
         &format!("username:acct:{}", p.account),
         st.limits.directory_number,
     )?;
+    st.rate_limit(&format!("username:change:{}", p.account), st.limits.username_change_account)?;
     let req: SetUsernameRequest = parse_json(body, MAX_JSON_BODY).await?;
     let mut value: Option<String> = None;
     if let Some(u) = req.username.as_deref().filter(|u| !u.trim().is_empty()) {
@@ -120,14 +166,7 @@ pub async fn set_username(State(st): State<AppState>, p: Principal, body: Body) 
             return Err(conflict("this username is not available"));
         }
         // Released recently by someone else: still theirs.
-        let reserved = sqlx::query!(
-            "SELECT account_id AS `account_id: String` FROM username_reservations WHERE username = ? AND expires_at >= ?",
-            v,
-            crate::now_millis()
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        if reserved.is_some_and(|r| r.account_id != p.account) {
+        if reserved_for_another(&mut tx, v, &p.account).await? {
             return Err(conflict("this username is taken"));
         }
         if super::bots::username_is_bot(&mut tx, v).await? {
@@ -153,9 +192,7 @@ pub async fn set_username(State(st): State<AppState>, p: Principal, body: Body) 
         .await?;
     if let Some(v) = &value {
         // Our own (or an expired) reservation of the new name is used up.
-        sqlx::query!("DELETE FROM username_reservations WHERE username = ?", v)
-            .execute(&mut *tx)
-            .await?;
+        use_up_reservation(&mut tx, v, &p.account).await?;
     }
     tx.commit().await?;
     Ok(no_content())
@@ -407,6 +444,7 @@ pub async fn add_alias(State(st): State<AppState>, p: Principal, body: Body) -> 
         &format!("username:acct:{}", p.account),
         st.limits.directory_number,
     )?;
+    st.rate_limit(&format!("username:change:{}", p.account), st.limits.username_change_account)?;
     let req: AliasRequest = parse_json(body, MAX_JSON_BODY).await?;
     let (alias, ok) = normalize_username(&req.alias);
     if !ok {
@@ -457,12 +495,7 @@ pub async fn add_alias(State(st): State<AppState>, p: Principal, body: Body) -> 
     if crate::admin::usernames::is_blocked(&mut tx, &alias).await? {
         return Err(conflict("this username is not available").with("reason", "username_taken"));
     }
-    let reserved = sqlx::query("SELECT account_id FROM username_reservations WHERE username = ? AND expires_at >= ?")
-        .bind(&alias)
-        .bind(crate::now_millis())
-        .fetch_optional(&mut *tx)
-        .await?;
-    if reserved.is_some_and(|r| r.string("account_id") != p.account) {
+    if reserved_for_another(&mut tx, &alias, &p.account).await? {
         return Err(taken());
     }
     if super::bots::username_is_bot(&mut tx, &alias).await? {
@@ -486,7 +519,7 @@ pub async fn add_alias(State(st): State<AppState>, p: Principal, body: Body) -> 
         Ok(_) => {}
     }
     // Our own (or an expired) reservation of the name is used up.
-    sqlx::query("DELETE FROM username_reservations WHERE username = ?").bind(&alias).execute(&mut *tx).await?;
+    use_up_reservation(&mut tx, &alias, &p.account).await?;
     tx.commit().await?;
     Ok(reply(StatusCode::OK, json!({"alias": alias, "name": name, "created_at": now})))
 }
@@ -526,11 +559,16 @@ pub async fn delete_alias(State(st): State<AppState>, p: Principal, Path(alias):
         &format!("username:acct:{}", p.account),
         st.limits.directory_number,
     )?;
+    st.rate_limit(&format!("username:change:{}", p.account), st.limits.username_change_account)?;
     let (alias, ok) = normalize_username(&alias);
     if !ok {
         return Err(not_found("unknown alias"));
     }
     let mut tx = st.db.begin().await?;
+    // The account row orders this account's alias and reservation changes.
+    if sqlx::query("SELECT id FROM accounts WHERE id = ? FOR UPDATE").bind(&p.account).fetch_optional(&mut *tx).await?.is_none() {
+        return Err(unauthorized("account not found"));
+    }
     let done = sqlx::query("DELETE FROM username_aliases WHERE alias = ? AND account_id = ?")
         .bind(&alias)
         .bind(&p.account)
@@ -552,6 +590,7 @@ pub async fn delete_alias(State(st): State<AppState>, p: Principal, Path(alias):
         .bind(expires_at)
         .execute(&mut *tx)
         .await?;
+        trim_reservations(&mut tx, &p.account).await?;
     }
     tx.commit().await?;
     Ok(no_content())

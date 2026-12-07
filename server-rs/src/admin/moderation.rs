@@ -105,6 +105,9 @@ pub async fn logout_account(pool: &MySqlPool, account: &str) -> Result<Option<Ve
             .iter()
             .map(|r| r.device_id)
             .collect();
+    // Like an unlink by the account itself: a device that is locked (no token to try) can
+    // still learn that it was removed (POST /v1/devices/revocation-status).
+    crate::api::devices::record_revocations(&mut tx, account, None).await?;
     sqlx::query!("DELETE FROM devices WHERE account_id = ?", account)
         .execute(&mut *tx)
         .await?;

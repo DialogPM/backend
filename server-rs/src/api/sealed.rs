@@ -125,6 +125,9 @@ pub async fn sealed_send(
     st.rate_limit(&format!("sealed:ip:{ip}"), st.limits.sealed_ip)?;
     let dest = path_uuid("account_id", &account_id)?;
     check_unidentified_access(&st, &headers, &dest).await?;
+    // One address towards one account (M13): far above what a conversation needs, far below
+    // what fills a queue of 10 000.
+    st.rate_limit(&format!("sealed:pair:{ip}:{dest}"), st.limits.sealed_pair)?;
     messages::send_messages(&st, None, &format!("ip:{ip}"), &account_id, body).await
 }
 
@@ -136,11 +139,14 @@ pub async fn sealed_keys(
     headers: HeaderMap,
     Path((account_id, device)): Path<(String, String)>,
 ) -> ApiResult {
-    st.rate_limit(
-        &format!("sealed-keys:ip:{}", st.client_ip(&headers, peer)),
-        st.limits.sealed_keys_ip,
-    )?;
+    let ip = st.client_ip(&headers, peer);
+    st.rate_limit(&format!("sealed-keys:ip:{ip}"), st.limits.sealed_keys_ip)?;
     let dest = path_uuid("account_id", &account_id)?;
+    keys::parse_device(&device)?;
     check_unidentified_access(&st, &headers, &dest).await?;
+    // Every fetch consumes one-time keys of the target. An authenticated fetcher is held to
+    // `keys_pair` per target; without this an anonymous one had only the per-address limit,
+    // enough to empty a target's one-time keys and its hourly budget for everyone else.
+    st.rate_limit(&format!("sealed-keys:pair:{ip}:{dest}"), st.limits.sealed_keys_pair)?;
     keys::fetch_bundles(&st, None, &account_id, &device).await
 }

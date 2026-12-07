@@ -183,7 +183,13 @@ async fn run() -> Result<(), String> {
     }
 
     let sms: Option<Arc<dyn sms::SmsSender>> = match cfg.sms_provider.as_str() {
-        "log" => Some(Arc::new(sms::LogSender)),
+        "log" => {
+            tracing::warn!(
+                "CHATAPP_SMS_PROVIDER=log: phone numbers and their verification codes are written to the server log \
+                 and no SMS is sent. For development only; use \"twilio\", or \"none\" to turn phone verification off."
+            );
+            Some(Arc::new(sms::LogSender))
+        }
         "twilio" => Some(Arc::new(sms::TwilioSender::new(
             cfg.twilio_account_sid.clone(),
             cfg.twilio_auth_token.clone(),

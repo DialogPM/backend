@@ -94,7 +94,7 @@ pub fn recent(min_level: &str, limit: usize) -> Vec<LogEntry> {
 }
 
 /// Masks IPv4 addresses ("x.x.x.x"), IPv6 addresses ("x:x::x") and long base64/hex runs
-/// (possible tokens or keys; UUIDs and account numbers are shorter and stay readable).
+/// (possible tokens or keys; UUIDs and account numbers stay readable).
 pub fn sanitize(s: &str) -> String {
     static RES: OnceLock<[Regex; 3]> = OnceLock::new();
     let [v4, v6, token] = RES.get_or_init(|| {
@@ -102,7 +102,7 @@ pub fn sanitize(s: &str) -> String {
             Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").unwrap(),
             // Anything with "::" or at least 5 colons between hex groups.
             Regex::new(r"(?i)[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}").unwrap(),
-            Regex::new(r"[A-Za-z0-9+/_]{32,}={0,2}").unwrap(),
+            Regex::new(r"[A-Za-z0-9+/_-]{32,}={0,2}").unwrap(),
         ]
     });
     let s = v4.replace_all(s, "x.x.x.x");
@@ -114,7 +114,15 @@ pub fn sanitize(s: &str) -> String {
             m.to_string()
         }
     });
-    let s = token.replace_all(&s, "[redacted]");
+    // Tokens are base64url, so `-` belongs to the run. An account or group id (a canonical
+    // UUID, also a run with `-`) stays readable.
+    let s = token.replace_all(&s, |c: &regex::Captures| {
+        if is_canonical_uuid(&c[0]) {
+            c[0].to_string()
+        } else {
+            "[redacted]".to_string()
+        }
+    });
     let mut out = s.into_owned();
     if out.len() > MAX_MESSAGE {
         let mut cut = MAX_MESSAGE;
@@ -125,6 +133,15 @@ pub fn sanitize(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+fn is_canonical_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 #[cfg(test)]
@@ -142,6 +159,17 @@ mod tests {
         let id = "account=0b6c8a52-3c1e-4f0e-9a43-2d4f7d1e8b11 at 12:30";
         assert_eq!(sanitize(id), id);
         assert_eq!(sanitize("version 1.0.0"), "version 1.0.0");
+    }
+
+    /// Device and bot tokens are base64url: 43 characters that may hold `-`.
+    #[test]
+    fn tokens_with_a_dash_are_masked_and_uuids_are_not() {
+        assert_eq!(sanitize("token=abcdefghijklmnop-rstuvwxyzABCDEF0123456_89a end"), "token=[redacted] end");
+        assert_eq!(sanitize("t=-bcdefghijklmnopqrstuvwxyzABCDEF012345678- x"), "t=[redacted] x");
+        let id = "account=3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b device=2";
+        assert_eq!(sanitize(id), id);
+        // Not a UUID: the same length, another shape.
+        assert_eq!(sanitize("k=3f2b8c1e9-a4d-4e6f-8b7a-1c2d3e4f5a6b"), "k=[redacted]");
     }
 
     #[test]

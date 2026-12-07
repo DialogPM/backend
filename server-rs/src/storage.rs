@@ -96,24 +96,32 @@ impl Minio {
         let b = Bucket::new(bucket, region.clone(), creds.clone())
             .map_err(|e| e.to_string())?
             .with_path_style();
-        match b.exists().await {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(e) = Bucket::create_with_path_style(
-                    bucket,
-                    region,
-                    creds,
-                    BucketConfiguration::default(),
-                )
-                .await
-                {
-                    // Another instance may have created it concurrently.
-                    if !b.exists().await.unwrap_or(false) {
-                        return Err(format!("minio make bucket: {e}"));
-                    }
+        // Listing one object tells whether the bucket is there. (Not `exists()`: it lists all
+        // the buckets of the account, which a key limited to one bucket may not do and whose
+        // answer some services, Backblaze B2 among them, give in another shape.)
+        let missing = match b.list_page(String::new(), None, None, None, Some(1)).await {
+            Ok((_, code)) if (200..300).contains(&code) => false,
+            Ok((_, 404)) => true,
+            Ok((_, code)) => return Err(format!("minio bucket check: HTTP {code}")),
+            Err(e) => {
+                // A missing bucket also lands here: MinIO answers 404 with an `<Error>` body,
+                // which the client then fails to read as a listing ("missing field `Name`").
+                let msg = e.to_string();
+                if !(msg.contains("NoSuchBucket") || msg.contains("404") || msg.contains("missing field")) {
+                    return Err(format!("minio bucket check: {msg}"));
+                }
+                true
+            }
+        };
+        if missing {
+            if let Err(e) =
+                Bucket::create_with_path_style(bucket, region, creds, BucketConfiguration::default()).await
+            {
+                // Another instance may have created it concurrently.
+                if b.list_page(String::new(), None, None, None, Some(1)).await.is_err() {
+                    return Err(format!("minio make bucket: {e}"));
                 }
             }
-            Err(e) => return Err(format!("minio bucket check: {e}")),
         }
         Ok(Minio { bucket: b })
     }
@@ -201,8 +209,8 @@ impl Store for Minio {
                 return Err(StorageError::NotFound);
             }
             use futures_util::StreamExt;
+            // The response is itself the stream of the body's chunks.
             let stream = resp
-                .bytes
                 .map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
             Ok((Box::pin(stream) as ByteStream, size))
         })
@@ -260,5 +268,48 @@ impl Store for Memory {
             self.objects.lock().unwrap().remove(key);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod s3_tests {
+    use super::*;
+
+    /// A round trip against a real S3 service (MinIO, Backblaze B2, ...): a small object (sent
+    /// from memory) and one over the spool limit (sent as a stream), read back, compared and
+    /// deleted. Not run by default; it needs a bucket:
+    ///   S3_TEST_ENDPOINT=host[:port] S3_TEST_BUCKET=... S3_TEST_ACCESS_KEY=... \
+    ///   S3_TEST_SECRET_KEY=... [S3_TEST_REGION=...] [S3_TEST_SSL=false] \
+    ///   cargo test s3_round_trip -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn s3_round_trip() {
+        use futures_util::StreamExt;
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let store = Minio::connect(
+            &var("S3_TEST_ENDPOINT"),
+            &var("S3_TEST_ACCESS_KEY"),
+            &var("S3_TEST_SECRET_KEY"),
+            &var("S3_TEST_BUCKET"),
+            var("S3_TEST_SSL") != "false",
+            &var("S3_TEST_REGION"),
+        )
+        .await
+        .expect("connect");
+        for size in [1234u64, MEMORY_SPOOL_LIMIT + 3 * 1024 * 1024 + 7] {
+            let key = format!("selftest-{}-{size}", std::process::id());
+            let data: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+            store.put(&key, Box::pin(std::io::Cursor::new(data.clone())), size).await.expect("put");
+            let (mut stream, got_size) = store.get(&key).await.expect("get");
+            assert_eq!(got_size, size);
+            let mut got = Vec::with_capacity(size as usize);
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.expect("chunk"));
+            }
+            assert!(got == data, "the object read back differs ({size} bytes)");
+            store.delete(&key).await.expect("delete");
+            assert!(matches!(store.get(&key).await, Err(StorageError::NotFound)), "still there after delete");
+            store.delete(&key).await.expect("deleting a missing object is not an error");
+        }
     }
 }

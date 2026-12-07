@@ -206,6 +206,17 @@ struct DeviceBundle {
     prekey: Option<PreKeyOut>,
 }
 
+/// The device of a bundle request: `*` (0, every device) or a device id.
+pub fn parse_device(device: &str) -> Result<i64, ApiError> {
+    if device == "*" {
+        return Ok(0);
+    }
+    match device.parse::<i64>() {
+        Ok(d) if (1..=MAX_DEVICE_ID).contains(&d) => Ok(d),
+        _ => Err(bad_request("device must be * or a device id in 1..127")),
+    }
+}
+
 pub async fn get_keys(
     State(st): State<AppState>,
     p: Principal,
@@ -223,19 +234,14 @@ pub async fn fetch_bundles(
     device: &str,
 ) -> ApiResult {
     let target = path_uuid("account_id", account_id)?;
+    // Before any budget is spent: a request that cannot be served costs the target nothing.
+    let want_device = parse_device(device)?;
     // Every fetch consumes one-time keys of the target: bound how fast one account can drain
     // another, and how fast everyone together can drain one account.
     if let Some(p) = p {
         st.rate_limit(&format!("keys:pair:{}:{}", p.account, target), st.limits.keys_pair)?;
     }
     st.rate_limit(&format!("keys:target:{target}"), st.limits.keys_target)?;
-    let mut want_device = 0; // 0 = all devices
-    if device != "*" {
-        want_device = match device.parse::<i64>() {
-            Ok(d) if (1..=MAX_DEVICE_ID).contains(&d) => d,
-            _ => return Err(bad_request("device must be * or a device id in 1..127")),
-        };
-    }
 
     let mut tx = st.db.begin().await?;
     let identity_key = match sqlx::query!("SELECT identity_key FROM accounts WHERE id = ?", &target)

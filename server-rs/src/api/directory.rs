@@ -39,6 +39,7 @@ pub(crate) async fn write_directory_entry(st: &AppState, column: &str, value: &s
 
 /// The directory entry of the account whose `column` equals `value` (404 when there is none).
 pub(crate) async fn directory_entry(st: &AppState, column: &str, value: &str) -> Result<serde_json::Value, crate::error::ApiError> {
+    // nosemgrep: dialog-sql-built-with-format -- only a column name given as a literal by every caller is joined in
     let row = sqlx::query(&format!(
         "SELECT id, number, identity_key, username FROM accounts WHERE {column} = ?"
     ))

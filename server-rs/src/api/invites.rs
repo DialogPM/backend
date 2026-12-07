@@ -239,12 +239,19 @@ pub async fn join(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
     {
         return Err(too_large("intro exceeds 4 KiB"));
     }
+    // Which group the link belongs to is read outside the transaction. Under MySQL's
+    // REPEATABLE READ the first plain SELECT of a transaction fixes the snapshot every later
+    // plain SELECT sees: read inside, it would be taken before the wait for the group lock,
+    // and the checks below (link still valid, approval, ban, member limit) would see the group
+    // as it was before the changes that were made while this request waited.
+    let gid = invite_by_token(&st.db, &req.token).await?.group_id;
     let mut tx = st.db.begin().await?;
-    let inv = invite_by_token(&mut *tx, &req.token).await?;
-    let gid = inv.group_id;
     let mut g = lock_group(&mut tx, &gid).await?;
-    // The link may have been reset while we waited for the lock.
+    // The link may have been reset or turned off while we waited for the lock.
     let inv = invite_by_token(&mut *tx, &req.token).await?;
+    if inv.group_id != gid {
+        return Err(not_found("unknown invite"));
+    }
     let members = load_members(&mut *tx, &gid).await?;
     if find_member(&members, &p.account).is_some() {
         tx.commit().await?;

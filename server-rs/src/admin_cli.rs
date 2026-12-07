@@ -118,6 +118,7 @@ struct ReportRow {
 
 async fn list(pool: &MySqlPool, all: bool, limit: i64) -> Result<String, sqlx::Error> {
     let filter = if all { "" } else { "WHERE r.resolved_at IS NULL" };
+    // nosemgrep: dialog-sql-built-with-format -- only one of the fixed WHERE clauses chosen just above is joined in
     let rows = sqlx::query(&format!(
         "SELECT r.id, r.reporter_id, r.reported_id, r.envelope_ids, r.report_count, r.created_at,
                 r.updated_at, r.resolved_at, a.banned_at

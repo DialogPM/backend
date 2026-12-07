@@ -47,6 +47,9 @@ struct Session {
     /// The new device's key (== creator_key for mode new).
     new_key: Option<Vec<u8>>,
     payload: Option<Vec<u8>>,
+    /// The device that approved the link (None until approved). Its unlinking withdraws the
+    /// payload it handed over, not only the link token.
+    approver_device: Option<i64>,
     link_token: String,
     expires_at: i64,
 }
@@ -123,14 +126,18 @@ impl ProvisioningStore {
     }
 
     /// Drops the pending device-linking grants of an account: every one (`device` None: account
-    /// recovery, where all devices are replaced) or those approved by one device (unlinked).
-    /// link_device checks the approving device again, so this only shortens the window.
+    /// recovery, deletion or forced logout, where all devices go) or those approved by one
+    /// device (unlinked). The approved sessions go too: they hold the payload with the
+    /// account's keys, which the new device's poll would otherwise still hand out.
+    /// link_device checks the approving device again, so for the tokens this only shortens
+    /// the window.
     pub fn revoke(&self, account: &str, device: Option<i64>) {
         let mut ps = self.lock();
         ps.tokens.retain(|_, t| t.account != account || device.is_some_and(|d| d != t.approver_device));
-        if device.is_none() {
-            ps.sessions.retain(|_, s| !(s.account == account && s.state == "approved"));
-        }
+        ps.sessions.retain(|_, s| {
+            let by_removed = device.is_none() || s.approver_device == device;
+            !(s.account == account && s.state == "approved" && by_removed)
+        });
     }
 }
 
@@ -195,6 +202,7 @@ pub async fn create(State(st): State<AppState>, req: Request) -> ApiResult {
         new_key: (req.mode == "new").then(|| creator_key.clone()),
         creator_key,
         payload: None,
+        approver_device: None,
         link_token: String::new(),
         expires_at: crate::now_millis() + PROVISIONING_TTL_MS,
     };
@@ -349,6 +357,7 @@ pub async fn approve(
         }
         sess.account = p.account.clone();
         sess.payload = Some(req.payload);
+        sess.approver_device = Some(p.device);
         sess.link_token = token.clone();
         sess.state = "approved".into();
     }
@@ -473,6 +482,7 @@ mod tests {
             creator_key: Vec::new(),
             new_key: None,
             payload: None,
+            approver_device: None,
             link_token: String::new(),
             expires_at: crate::now_millis() + PROVISIONING_TTL_MS,
         }
@@ -503,5 +513,36 @@ mod tests {
         let ps = store.lock();
         assert_eq!(ps.tokens.keys().collect::<Vec<_>>(), ["b1"]);
         assert_eq!(ps.sessions.keys().collect::<Vec<_>>(), ["sb"]);
+    }
+
+    /// The payload with the account's keys is withdrawn with the device that handed it over.
+    #[test]
+    fn revoke_drops_the_sessions_a_removed_device_approved() {
+        let store = ProvisioningStore::default();
+        let by = |account: &str, device: i64| Session {
+            approver_device: Some(device),
+            payload: Some(vec![1, 2, 3]),
+            ..approved(account)
+        };
+        {
+            let mut ps = store.lock();
+            ps.sessions.insert("a1".into(), by("acct-a", 1));
+            ps.sessions.insert("a2".into(), by("acct-a", 2));
+            ps.sessions.insert("b2".into(), by("acct-b", 2));
+            // Not approved yet: nothing to withdraw.
+            ps.sessions.insert("w".into(), Session { state: "waiting".into(), ..approved("acct-a") });
+        }
+        store.revoke("acct-a", Some(2));
+        {
+            let ps = store.lock();
+            let mut left: Vec<_> = ps.sessions.keys().cloned().collect();
+            left.sort();
+            assert_eq!(left, ["a1", "b2", "w"]);
+        }
+        store.revoke("acct-a", None);
+        let ps = store.lock();
+        let mut left: Vec<_> = ps.sessions.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["b2", "w"]);
     }
 }

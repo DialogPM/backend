@@ -4,6 +4,7 @@
 //! It exposes operational and moderation data only: never message content (the server has
 //! none), never who talks to whom, never IP addresses.
 
+pub mod attachments;
 pub mod auth;
 pub mod bots;
 pub mod logbuf;
@@ -71,6 +72,9 @@ pub fn routes(st: &AppState) -> Router<AppState> {
         .route("/v1/admin/countries", get(countries))
         .route("/v1/admin/platforms", get(platforms))
         .route("/v1/admin/groups", get(groups))
+        .route("/v1/admin/attachments", get(attachments::list))
+        .route("/v1/admin/attachments/summary", get(attachments::summary))
+        .route("/v1/admin/attachments/accounts", get(attachments::accounts))
         .route("/v1/admin/reports", get(list_reports))
         .route("/v1/admin/reports/{id}/resolve", post(resolve_report))
         .route("/v1/admin/accounts", get(search_accounts))
@@ -606,6 +610,7 @@ async fn groups(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult 
     let mut per_day: HashMap<(i64, &str), i64> = HashMap::new();
     let mut sum = [0i64; 4];
     for (kind, table, members) in GROUP_KINDS {
+        // nosemgrep: dialog-sql-built-with-format -- only table names from the GROUP_KINDS constant is joined in
         let r = sqlx::query(&format!(
             "SELECT COUNT(*) AS total, CAST(COALESCE(SUM(created_at >= ?), 0) AS SIGNED) AS d1,
                     CAST(COALESCE(SUM(created_at >= ?), 0) AS SIGNED) AS d7,
@@ -621,6 +626,7 @@ async fn groups(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult 
         for (a, b) in sum.iter_mut().zip(totals) {
             *a += b;
         }
+        // nosemgrep: dialog-sql-built-with-format -- only table names from the GROUP_KINDS constant is joined in
         let sizes: Vec<(i64, i64)> = sqlx::query(&format!(
             "SELECT members, COUNT(*) AS n
              FROM (SELECT COUNT(m.group_id) AS members FROM {table} g LEFT JOIN {members} m ON m.group_id = g.id GROUP BY g.id) t
@@ -631,6 +637,7 @@ async fn groups(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult 
         .iter()
         .map(|r| (r.i64("members"), r.i64("n")))
         .collect();
+        // nosemgrep: dialog-sql-built-with-format -- only table names from the GROUP_KINDS constant is joined in
         for r in sqlx::query(&format!("SELECT FLOOR(created_at / {DAY_MS}) AS day, COUNT(*) AS n FROM {table} WHERE created_at >= ? GROUP BY day"))
             .bind(first * DAY_MS)
             .fetch_all(&st.db)
@@ -700,6 +707,7 @@ async fn list_reports(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiR
     let limit = int_param(&p, "limit", 50, 1, 500)?;
     let offset = int_param(&p, "offset", 0, 0, 1_000_000)?;
     let total = scalar(&st.db, &format!("SELECT COUNT(*) AS v FROM spam_reports r {filter}"), &[]).await?.unwrap_or(0);
+    // nosemgrep: dialog-sql-built-with-format -- only one of the fixed WHERE clauses chosen just above is joined in
     let rows = sqlx::query(&format!(
         "SELECT r.id, r.created_at, r.updated_at, r.reporter_id, r.reported_id, a.number, r.reason,
                 r.envelope_ids, r.report_count, r.resolved_at, r.resolution, r.resolution_note
@@ -1000,7 +1008,9 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
 async fn do_ban(st: &AppState, account: &str, reason: Option<&str>) -> Result<Option<moderation::BanOutcome>, ApiError> {
     let out = moderation::ban_account(&st.db, account, reason).await?;
     if out.is_some() {
+        st.prov.revoke(account, None);
         st.hub.close_account(account, &json!({"kind": "account_banned"}), "account banned");
+        crate::api::bots::wake_owner(st, account).await;
         *OVERVIEW_CACHE.lock().unwrap() = None;
         info!(account, "admin banned account");
     }
@@ -1034,6 +1044,7 @@ async fn unban(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult 
 async fn logout(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let id = account_id(&id)?;
     let devices = moderation::logout_account(&st.db, &id).await?.ok_or_else(|| not_found("unknown account"))?;
+    st.prov.revoke(&id, None);
     for d in &devices {
         st.hub.close_device(&id, *d, "device unlinked");
     }
