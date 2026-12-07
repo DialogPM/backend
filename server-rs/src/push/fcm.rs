@@ -279,6 +279,15 @@ pub(crate) fn message_body(token: &str, tag: &str, wake: &Wake, now_secs: u64) -
     }
 }
 
+impl Fcm {
+    /// One attempt to push a wake-up, without retries: Ok, or (temporary?, retry_after,
+    /// error). For the push gateway, whose caller retries by itself.
+    pub(crate) async fn try_send(&self, token: &str, tag: &str, wake: &Wake) -> Result<(), AttemptError> {
+        let body = message_body(token, tag, wake, crate::now_millis() as u64 / 1000);
+        self.send_once(&body).await
+    }
+}
+
 impl Notifier for Fcm {
     /// Pushes a wake-up, retrying 5xx / 429 / network errors with backoff.
     fn send<'a>(&'a self, token: &'a str, tag: &'a str, wake: &'a Wake) -> BoxFuture<'a, Result<(), PushError>> {

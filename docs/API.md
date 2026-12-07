@@ -771,6 +771,9 @@ optionally as an APNs VoIP (PushKit) push. A push never contains message data, t
 the conversation: only "new messages" or "incoming call" with the call id, plus the device's
 opaque push tag. The app then connects, fetches and decrypts locally. Setup: docs/PUSH-SETUP.md.
 
+A server without FCM credentials (one used with the published apps, whose credentials belong
+to their publisher) can ask a push gateway to send the same pushes: docs/PUSH-GATEWAY.md.
+
 `PUT /v1/devices/current/push` (auth)
 
 ```json

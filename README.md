@@ -85,6 +85,7 @@ All configuration is via environment variables (see also [`.env.example`](../.en
 | `CHATAPP_TWILIO_AUTH_TOKEN` | | Twilio auth token (twilio provider). |
 | `CHATAPP_TWILIO_FROM` | | Sender number in E.164 (twilio provider). |
 | `CHATAPP_FCM_CREDENTIALS_FILE` | *(empty)* | Firebase service account JSON for mobile push (see "Push notifications"). Empty disables push. |
+| `CHATAPP_PUSH_GATEWAY_URL`, `CHATAPP_PUSH_GATEWAY_KEY` | *(empty)* | A push gateway that sends the pushes for a server used with the published apps, and the key its operator gave this server (see [docs/PUSH-GATEWAY.md](docs/PUSH-GATEWAY.md)). Not together with `CHATAPP_FCM_CREDENTIALS_FILE`. |
 | `CHATAPP_TRUSTED_PROXY_HEADER` | *(empty)* | Header carrying the client IP set by your reverse proxy (`X-Forwarded-For` uses the right-most entry, or `X-Real-IP`). Only set it if the server is reachable exclusively through the proxy. |
 | `CHATAPP_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 | `CHATAPP_LOG_FORMAT` | `text` | `text` or `json`. |
@@ -92,6 +93,12 @@ All configuration is via environment variables (see also [`.env.example`](../.en
 Tokens, auth keys, message contents and query strings are never logged.
 
 ## Push notifications
+
+**With the published Dialog apps** (App Store, Google Play) a server cannot send pushes
+itself: the push credentials belong to the publisher of the apps. Ask for a key of the push
+gateway and set `CHATAPP_PUSH_GATEWAY_URL` and `CHATAPP_PUSH_GATEWAY_KEY`; nothing below is
+needed then. See [docs/PUSH-GATEWAY.md](docs/PUSH-GATEWAY.md). The rest of this section is
+for apps you built and published yourself.
 
 Mobile apps are suspended in the background, so when an envelope is stored for a device with
 no open WebSocket the server sends a content-free "new message" wake-up through Firebase

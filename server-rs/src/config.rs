@@ -51,6 +51,10 @@ pub struct Config {
 
     /// Firebase service account JSON used for push notifications; empty disables push.
     pub fcm_credentials_file: String,
+    /// A push gateway (docs/PUSH-GATEWAY.md) that sends the pushes for a server without
+    /// credentials of its own, and the key its operator gave this server. Both or neither.
+    pub push_gateway_url: String,
+    pub push_gateway_key: String,
     /// APNs token-based auth key (.p8) for direct VoIP (PushKit) pushes of incoming calls to
     /// iOS; empty disables them (calls then go through FCM like messages).
     pub apns_key_file: String,
@@ -126,6 +130,8 @@ impl Default for Config {
             twilio_auth_token: String::new(),
             twilio_from: String::new(),
             fcm_credentials_file: String::new(),
+            push_gateway_url: String::new(),
+            push_gateway_key: String::new(),
             apns_key_file: String::new(),
             apns_key_id: String::new(),
             apns_team_id: String::new(),
@@ -264,6 +270,8 @@ impl Config {
         string!("CHATAPP_TWILIO_AUTH_TOKEN", c.twilio_auth_token);
         string!("CHATAPP_TWILIO_FROM", c.twilio_from);
         string!("CHATAPP_FCM_CREDENTIALS_FILE", c.fcm_credentials_file);
+        string!("CHATAPP_PUSH_GATEWAY_URL", c.push_gateway_url);
+        string!("CHATAPP_PUSH_GATEWAY_KEY", c.push_gateway_key);
         string!("CHATAPP_APNS_KEY_FILE", c.apns_key_file);
         string!("CHATAPP_APNS_KEY_ID", c.apns_key_id);
         string!("CHATAPP_APNS_TEAM_ID", c.apns_team_id);
@@ -348,6 +356,20 @@ impl Config {
                 "CHATAPP_TURN_SECRET (at least 16 characters) is required with CHATAPP_TURN_URLS"
                     .into(),
             );
+        }
+        if c.push_gateway_url.is_empty() != c.push_gateway_key.is_empty() {
+            errs.push("CHATAPP_PUSH_GATEWAY_URL and CHATAPP_PUSH_GATEWAY_KEY go together".into());
+        } else if !c.push_gateway_url.is_empty() {
+            if !c.fcm_credentials_file.is_empty() {
+                errs.push("CHATAPP_PUSH_GATEWAY_URL: a server with CHATAPP_FCM_CREDENTIALS_FILE sends its pushes itself; set one of the two".into());
+            }
+            match crate::push::gateway::check_url(&c.push_gateway_url) {
+                Ok(url) => c.push_gateway_url = url,
+                Err(e) => errs.push(format!("CHATAPP_PUSH_GATEWAY_URL: {e}")),
+            }
+            if !crate::push::gateway::valid_key(&c.push_gateway_key) {
+                errs.push("CHATAPP_PUSH_GATEWAY_KEY: empty or malformed".into());
+            }
         }
         if !c.apns_key_file.is_empty() {
             let id_ok = |v: &str| v.len() == 10 && v.bytes().all(|b| b.is_ascii_alphanumeric());
@@ -441,6 +463,48 @@ mod tests {
         assert_eq!(parse_slog_level("debug"), Some("debug"));
         assert_eq!(parse_slog_level("error-1"), Some("warn"));
         assert_eq!(parse_slog_level("loud"), None);
+    }
+
+    #[test]
+    fn push_gateway_settings() {
+        let base = [
+            ("CHATAPP_MYSQL_DSN", "u:p@tcp(h:3306)/db"),
+            ("CHATAPP_SERVER_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("CHATAPP_MINIO_ACCESS_KEY", "a"),
+            ("CHATAPP_MINIO_SECRET_KEY", "b"),
+        ];
+        let with = |extra: &[(&str, &str)]| {
+            let mut all = base.to_vec();
+            all.extend_from_slice(extra);
+            Config::load(env(&all))
+        };
+        let c = with(&[]).unwrap();
+        assert!(c.push_gateway_url.is_empty() && c.push_gateway_key.is_empty());
+        let c = with(&[
+            ("CHATAPP_PUSH_GATEWAY_URL", "https://push.example.org/"),
+            ("CHATAPP_PUSH_GATEWAY_KEY", "dpg_abc"),
+        ])
+        .unwrap();
+        assert_eq!(c.push_gateway_url, "https://push.example.org");
+        // One without the other, a key sent in clear text, and two ways to push at once.
+        assert!(with(&[("CHATAPP_PUSH_GATEWAY_URL", "https://push.example.org")]).is_err());
+        assert!(with(&[("CHATAPP_PUSH_GATEWAY_KEY", "dpg_abc")]).is_err());
+        assert!(with(&[
+            ("CHATAPP_PUSH_GATEWAY_URL", "http://push.example.org"),
+            ("CHATAPP_PUSH_GATEWAY_KEY", "dpg_abc"),
+        ])
+        .is_err());
+        assert!(with(&[
+            ("CHATAPP_PUSH_GATEWAY_URL", "https://push.example.org"),
+            ("CHATAPP_PUSH_GATEWAY_KEY", "two words"),
+        ])
+        .is_err());
+        assert!(with(&[
+            ("CHATAPP_PUSH_GATEWAY_URL", "https://push.example.org"),
+            ("CHATAPP_PUSH_GATEWAY_KEY", "dpg_abc"),
+            ("CHATAPP_FCM_CREDENTIALS_FILE", "/f.json"),
+        ])
+        .is_err());
     }
 
     #[test]

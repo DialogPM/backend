@@ -16,6 +16,7 @@ mod keytrans;
 mod metrics;
 mod operator;
 mod push;
+mod pushgw;
 mod ratelimit;
 mod sealed;
 mod settings;
@@ -114,8 +115,23 @@ async fn healthcheck() -> i32 {
 
 #[tokio::main]
 async fn main() {
-    // Operator subcommands (`reports ...`, see admin_cli.rs); otherwise start the server.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The push gateway and its keys (`push-gateway ...`, see pushgw.rs).
+    match pushgw::parse(&args) {
+        Ok(Some(cmd)) => {
+            if let Err(e) = pushgw::run(cmd).await {
+                eprintln!("chatserver: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("chatserver: {e}\n{}", pushgw::USAGE);
+            std::process::exit(2);
+        }
+    }
+    // Operator subcommands (`reports ...`, see admin_cli.rs); otherwise start the server.
     match admin_cli::parse(&args) {
         Ok(Some(cmd)) => {
             if let Err(e) = admin_cli::run(cmd).await {
@@ -198,8 +214,13 @@ async fn run() -> Result<(), String> {
         _ => None,
     };
 
-    let fcm: Option<Arc<dyn push::Notifier>> = if cfg.fcm_credentials_file.is_empty() {
-        info!("FCM push disabled (CHATAPP_FCM_CREDENTIALS_FILE not set)");
+    let fcm: Option<Arc<dyn push::Notifier>> = if !cfg.push_gateway_url.is_empty() {
+        let gateway = push::gateway::GatewayClient::new(&cfg.push_gateway_url, &cfg.push_gateway_key)
+            .map_err(|e| format!("push gateway: {e}"))?;
+        info!(provider = "gateway", host = %gateway.host(), "push notifications enabled");
+        Some(Arc::new(gateway))
+    } else if cfg.fcm_credentials_file.is_empty() {
+        info!("FCM push disabled (neither CHATAPP_FCM_CREDENTIALS_FILE nor CHATAPP_PUSH_GATEWAY_URL is set)");
         None
     } else {
         let creds = std::fs::read(&cfg.fcm_credentials_file)

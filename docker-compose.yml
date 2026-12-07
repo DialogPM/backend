@@ -104,6 +104,32 @@ services:
       retries: 3
       start_period: 30s
 
+  # Push gateway (optional, for the publisher of the apps only): lets servers run by other
+  # people wake the phones of their users. docker compose --profile push-gateway up -d
+  # It needs the Firebase credentials (CHATAPP_FCM_CREDENTIALS_FILE in .env, as for the server)
+  # and a directory for its keys file, writable by UID 65532. See docs/PUSH-GATEWAY.md.
+  push-gateway:
+    image: chatapp-server:latest
+    restart: unless-stopped
+    profiles: ["push-gateway"]
+    command: ["push-gateway"]
+    environment:
+      CHATAPP_LISTEN_ADDR: ":8080"
+      CHATAPP_FCM_CREDENTIALS_FILE: ${CHATAPP_FCM_CREDENTIALS_FILE:-}
+      CHATAPP_PUSH_GATEWAY_KEYS_FILE: /var/lib/push-gateway/keys.json
+      CHATAPP_LOG_LEVEL: ${CHATAPP_LOG_LEVEL:-info}
+    ports:
+      - "${CHATAPP_PUSH_GATEWAY_PUBLISH:-127.0.0.1:8090}:8080"
+    volumes:
+      - ${CHATAPP_SECRETS_DIR:-./secrets}:/run/secrets/chatapp:ro
+      - ${CHATAPP_PUSH_GATEWAY_DIR:-./push-gateway}:/var/lib/push-gateway
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/chatserver", "-healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # TURN relay for voice calls (optional): docker compose --profile calls up -d
   # Set CHATAPP_TURN_SECRET and CHATAPP_TURN_URLS in .env (see .env.example). Uses the host
   # network because TURN needs a range of UDP ports; open 3478/udp+tcp and 49160-49400/udp.

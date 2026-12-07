@@ -3,12 +3,14 @@
 //! id), plus the opaque tag the device registered so an app holding several accounts knows
 //! which one to wake. The Dispatcher decides when to push (bounded async queue, per-device
 //! coalescing, fallback for sockets that stopped acknowledging, token clearing); a Notifier
-//! delivers one push (FCM for Android and iOS alerts, APNs for iOS VoIP call pushes).
+//! delivers one push (FCM for Android and iOS alerts, APNs for iOS VoIP call pushes; a server
+//! without FCM credentials can ask a push gateway to send the FCM ones, see `gateway`).
 //!
 //! Tokens are secrets of the user's install: they are never logged.
 
 pub mod apns;
 pub mod fcm;
+pub mod gateway;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

@@ -5,6 +5,10 @@ and the mobile app. It stays **off until the credentials below are provided**: w
 server logs `FCM push disabled` / `APNs VoIP call pushes disabled`, `/v1/info` reports
 `"push_enabled": false`, and the app runs normally (notifications only while it runs).
 
+A server used with the **published** Dialog apps cannot have these credentials: they belong
+to whoever published the apps. Such a server asks a push gateway instead, with two settings
+and nothing from this checklist: see [PUSH-GATEWAY.md](PUSH-GATEWAY.md).
+
 ## How it works (privacy model)
 
 Like Signal, a push is only a wake-up signal. It never contains message content, the sender,
