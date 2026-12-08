@@ -116,4 +116,5 @@ Content-Type: application/json
 | 502 | the push service refused the gateway | |
 | 503 | temporary failure (`Retry-After`) | tries again, up to 4 times |
 
-`GET /healthz` answers `ok`.
+`GET /healthz` answers `ok` (for a monitor). `GET /` is a short page for a person: that the
+gateway is online and what it does, nothing about its keys or its traffic.

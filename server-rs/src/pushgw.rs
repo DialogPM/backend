@@ -1,7 +1,7 @@
 //! The push gateway (docs/PUSH-GATEWAY.md): run with the server binary instead of the server,
 //!
 //! ```text
-//! chatserver push-gateway                              serves POST /v1/push
+//! chatserver push-gateway                              serves POST /v1/push (and a page at /)
 //! chatserver push-gateway keys add <name> [--per-minute N] [--per-day N]
 //! chatserver push-gateway keys list
 //! chatserver push-gateway keys disable|enable|remove <name>
@@ -457,8 +457,46 @@ async fn push(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -
     }
 }
 
+/// What a person who opens the gateway's address sees: that it runs, and what it is. Nothing
+/// about its keys or its traffic.
+const FRONT_PAGE: &str = "<!doctype html>
+<html lang=\"en\">
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta name=\"robots\" content=\"noindex\">
+<title>Dialog push gateway</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 34em; margin: 12vh auto; padding: 0 1.2em; color: #1c1c1e; background: #fff; }
+@media (prefers-color-scheme: dark) { body { color: #e9e9ec; background: #121214; } a { color: #8ab4ff; } }
+h1 { font-size: 1.3em; }
+.ok { color: #1a8f4c; font-weight: 600; }
+</style>
+<h1>Dialog push gateway</h1>
+<p class=\"ok\">&#9679; Online</p>
+<p>This service wakes the phones of people who use the Dialog apps with a server of their own.
+A push says only &ldquo;new message&rdquo; or &ldquo;incoming call&rdquo;: no content, no sender, no account.
+Nothing about the devices is kept.</p>
+<p><a href=\"https://github.com/DialogPM/backend/blob/main/docs/PUSH-GATEWAY.md\">How it works, and how to use it with your server</a></p>
+";
+
+async fn front_page() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+            ),
+        ],
+        FRONT_PAGE,
+    )
+        .into_response()
+}
+
 pub(crate) fn router(gw: Arc<Gateway>) -> Router {
     Router::new()
+        .route("/", get(front_page))
         .route("/v1/push", post(push))
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -784,6 +822,12 @@ mod tests {
         assert_eq!(c.get(format!("{}/v1/push", s.url)).send().await.unwrap().status().as_u16(), 405);
         assert_eq!(c.get(format!("{}/v1/info", s.url)).send().await.unwrap().status().as_u16(), 404);
         assert_eq!(c.get(format!("{}/healthz", s.url)).send().await.unwrap().text().await.unwrap(), "ok");
+        // The address itself says that the gateway runs, and nothing about its keys.
+        let page = c.get(format!("{}/", s.url)).send().await.unwrap();
+        assert_eq!(page.status().as_u16(), 200);
+        assert!(page.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+        let text = page.text().await.unwrap();
+        assert!(text.contains("Online") && !text.contains("chris"));
     }
 
     #[tokio::test]
