@@ -1,18 +1,24 @@
-//! Voice calls: ICE servers with short-lived TURN credentials.
+//! Voice calls: ICE servers with short-lived TURN credentials, and the ratings of calls.
 
+use std::time::Duration;
+
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha1::Sha1;
 use sha2::Sha256;
 
-use super::reply;
+use super::{no_content, reply};
 use crate::auth::Principal;
-use crate::error::ApiResult;
+use crate::db::RowExt;
+use crate::error::{bad_request, ApiResult};
+use crate::ratelimit::Rule;
 use crate::state::AppState;
+use crate::validate::parse_json;
 
 /// One RTCIceServer entry as WebRTC expects it.
 #[derive(Serialize)]
@@ -89,6 +95,50 @@ pub async fn ice_servers(State(st): State<AppState>, p: Principal) -> ApiResult 
         StatusCode::OK,
         json!({"ice_servers": servers, "ttl": ttl}),
     ))
+}
+
+#[derive(Deserialize)]
+struct Feedback {
+    stars: u8,
+    #[serde(default)]
+    video: bool,
+    #[serde(default)]
+    issues: Vec<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// Ratings per device: an app asks after a call now and then, never this often.
+const FEEDBACK_RULE: Rule = Rule::new(12, Duration::from_secs(3600));
+
+/// POST /v1/calls/feedback {"stars": 1..5, "video": bool, "issues": [...], "version": "0.2.18"}
+///
+/// How a call was, as the person answered when the app asked. Only the day's totals are kept
+/// (metrics::call_rating): not the account, not the call, not who was in it. The request is
+/// authenticated so that the totals cannot be filled from outside, and the system the rating
+/// counts under is the one of the device that sent it.
+pub async fn feedback(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
+    st.rate_limit(&format!("callfb:{}:{}", p.account, p.device), FEEDBACK_RULE)?;
+    let req: Feedback = parse_json(body, 4096).await?;
+    if !(1..=5).contains(&req.stars) {
+        return Err(bad_request("stars must be 1 to 5"));
+    }
+    let mut issues: Vec<&'static str> = Vec::new();
+    for i in &req.issues {
+        match crate::metrics::CALL_ISSUES.iter().find(|k| *k == i) {
+            Some(k) if !issues.contains(k) => issues.push(k),
+            Some(_) => {}
+            None => return Err(bad_request("unknown issue")),
+        }
+    }
+    let device = sqlx::query("SELECT platform, os FROM devices WHERE account_id = ? AND device_id = ?")
+        .bind(&p.account)
+        .bind(p.device)
+        .fetch_optional(&st.db)
+        .await?;
+    let system = device.map_or("other", |d| crate::metrics::system_of(&d.string("platform"), d.opt_string("os").as_deref()));
+    crate::metrics::call_rating(req.video, system, req.version.as_deref(), req.stars, &issues);
+    Ok(no_content())
 }
 
 #[cfg(test)]

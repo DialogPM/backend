@@ -284,6 +284,52 @@ pub fn bump_country_system(country: [u8; 2], system: &'static str) {
     *PENDING_SYSTEMS.lock().unwrap().entry((day, country, system)).or_default() += 1;
 }
 
+// --- call ratings ---------------------------------------------------------------------------
+//
+// What people answer when the app asks how a call was (`POST /v1/calls/feedback`). Only totals
+// per day are kept, in daily_stats: which account rated, which call and who was in it are
+// never written anywhere.
+
+/// `cf:<kind>:<system>:<stars>`: ratings by kind of call (`a` audio, `v` video), system and
+/// stars (1 to 5).
+pub const CALL_RATING: &str = "cf:";
+/// `cv:<system>:<version>:<stars>`: the same ratings by app version.
+pub const CALL_RATING_VERSION: &str = "cv:";
+/// `ci:<kind>:<system>:<issue>`: what went wrong, as ticked with a rating.
+pub const CALL_ISSUE: &str = "ci:";
+/// The problems a rating can tick: the sound cut out, echo, one side could not hear the
+/// other, the sound was late, background noise, the picture froze, the picture was unclear,
+/// the call ended by itself, the call took long to connect.
+pub const CALL_ISSUES: [&str; 9] = ["cut", "echo", "silent", "delay", "noise", "frozen", "blurry", "dropped", "slow"];
+
+/// Increments of the totals whose names are built at run time: (day, metric) -> count.
+static PENDING_NAMED: Mutex<BTreeMap<(i64, String), i64>> = Mutex::new(BTreeMap::new());
+
+fn bump_named(metric: String) {
+    let day = crate::now_millis().div_euclid(DAY_MS);
+    *PENDING_NAMED.lock().unwrap().entry((day, metric)).or_default() += 1;
+}
+
+/// An app version as the ratings keep it: two or three groups of up to three digits
+/// ("0.2.17"). Anything else is not kept.
+pub fn rating_version(v: &str) -> Option<&str> {
+    let parts: Vec<&str> = v.split('.').collect();
+    let ok = (2..=3).contains(&parts.len()) && parts.iter().all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    ok.then_some(v)
+}
+
+/// Counts one rating of a call: `stars` 1 to 5, the problems ticked (each one of CALL_ISSUES).
+pub fn call_rating(video: bool, system: &'static str, version: Option<&str>, stars: u8, issues: &[&'static str]) {
+    let kind = if video { 'v' } else { 'a' };
+    bump_named(format!("{CALL_RATING}{kind}:{system}:{stars}"));
+    if let Some(v) = version.and_then(rating_version) {
+        bump_named(format!("{CALL_RATING_VERSION}{system}:{v}:{stars}"));
+    }
+    for issue in issues {
+        bump_named(format!("{CALL_ISSUE}{kind}:{system}:{issue}"));
+    }
+}
+
 /// Today's call sessions per account, in memory only: (day, keyed hash of the account ->
 /// sessions). The hash key is random at each start and the map is dropped at the end of the
 /// day, so nothing here can be read back as an account; a restart forgets it (an account may
@@ -382,6 +428,22 @@ pub async fn flush(db: &MySqlPool) {
         if let Err(e) = r {
             tracing::warn!(error = %e, "write daily statistics failed");
             *PENDING.lock().unwrap().entry((day, metric)).or_default() += n;
+        }
+    }
+    let named = std::mem::take(&mut *PENDING_NAMED.lock().unwrap());
+    for ((day, metric), n) in named {
+        let r = sqlx::query(
+            "INSERT INTO daily_stats (day, metric, value) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE value = value + VALUES(value)",
+        )
+        .bind(day)
+        .bind(&metric)
+        .bind(n)
+        .execute(db)
+        .await;
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "write daily statistics failed");
+            *PENDING_NAMED.lock().unwrap().entry((day, metric)).or_default() += n;
         }
     }
     let systems = std::mem::take(&mut *PENDING_SYSTEMS.lock().unwrap());
@@ -559,5 +621,14 @@ mod tests {
         assert_eq!(date_string(0), "1970-01-01");
         assert_eq!(date_string(day_of(951_782_400_000)), "2000-02-29");
         assert_eq!(date_string(day_of(1_790_000_000_123)), "2026-09-21");
+    }
+
+    #[test]
+    fn rating_versions_are_only_plain_version_numbers() {
+        assert_eq!(rating_version("0.2.18"), Some("0.2.18"));
+        assert_eq!(rating_version("1.0"), Some("1.0"));
+        for bad in ["", "1", "1.2.3.4", "1.2.x", "1..2", "1234.1", "1.2:5", "0.2.18-beta"] {
+            assert_eq!(rating_version(bad), None, "{bad}");
+        }
     }
 }

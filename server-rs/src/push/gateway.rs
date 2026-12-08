@@ -15,6 +15,12 @@
 //! 429  over the key's quota (not retried)
 //! 502  the push provider refused  503  temporary failure (retried)
 //! ```
+//!
+//! A call for an iPhone goes to `POST {gateway}/v1/push/voip` instead, with the device's
+//! VoIP (PushKit) token as "token": the gateway sends it to Apple as a VoIP push, which
+//! rings full screen even when the app is closed. A gateway that does not send VoIP pushes
+//! answers 404 or 501; the call then arrives as the "Incoming call" notification, through
+//! `/v1/push`.
 
 use std::time::Duration;
 
@@ -26,6 +32,9 @@ use crate::storage::async_trait_shim::BoxFuture;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
 /// Maximum accepted length of a gateway key.
 pub const MAX_KEY_LEN: usize = 200;
+
+/// After a gateway said that it sends no VoIP pushes, it is not asked again for this long.
+const VOIP_RECHECK: Duration = Duration::from_secs(3600);
 
 pub struct GatewayClient {
     url: String,
@@ -86,18 +95,26 @@ impl GatewayClient {
 
     /// One attempt: Ok, or (temporary?, retry_after, error).
     async fn send_once(&self, body: &serde_json::Value) -> Result<(), AttemptError> {
+        self.post(&self.url, body).await.map_err(|(_, e)| e)
+    }
+
+    /// Like `send_once`, to `url`; an error comes with the HTTP status (0 when none).
+    async fn post(&self, url: &str, body: &serde_json::Value) -> Result<(), (u16, AttemptError)> {
         let resp = self
             .client
-            .post(&self.url)
+            .post(url)
             .bearer_auth(&self.key)
             .json(body)
             .send()
             .await
             .map_err(|e| {
                 (
-                    true,
-                    Duration::ZERO,
-                    PushError::Other(format!("push gateway: request failed: {}", e.without_url())),
+                    0,
+                    (
+                        true,
+                        Duration::ZERO,
+                        PushError::Other(format!("push gateway: request failed: {}", e.without_url())),
+                    ),
                 )
             })?;
         let status = resp.status().as_u16();
@@ -120,10 +137,62 @@ impl GatewayClient {
             msg += &format!(" ({reason})");
         }
         if status == 410 {
-            return Err((false, Duration::ZERO, PushError::InvalidToken(msg)));
+            return Err((status, (false, Duration::ZERO, PushError::InvalidToken(msg))));
         }
-        // Over the quota (429) is not retried: a later push tries again by itself.
-        Err((status >= 500 && status != 502, retry_after, PushError::Other(msg)))
+        // Over the quota (429) is not retried: a later push tries again by itself. Nor is
+        // 501: the gateway does not do what was asked.
+        let temporary = status >= 500 && status != 502 && status != 501;
+        Err((status, (temporary, retry_after, PushError::Other(msg))))
+    }
+}
+
+/// Calls for iPhones, as VoIP pushes through the gateway (the server's `voip` notifier when
+/// it has a gateway and no APNs key of its own). When the gateway sends none, the error makes
+/// the dispatcher fall back to the ordinary push.
+pub struct GatewayVoip {
+    gw: std::sync::Arc<GatewayClient>,
+    url: String,
+    /// Set when the gateway said it sends no VoIP pushes.
+    unsupported: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl GatewayVoip {
+    pub fn new(gw: std::sync::Arc<GatewayClient>) -> GatewayVoip {
+        let url = format!("{}/voip", gw.url);
+        GatewayVoip { gw, url, unsupported: std::sync::Mutex::new(None) }
+    }
+
+    fn known_unsupported(&self) -> bool {
+        self.unsupported.lock().unwrap().is_some_and(|at| at.elapsed() < VOIP_RECHECK)
+    }
+}
+
+impl Notifier for GatewayVoip {
+    fn send<'a>(&'a self, token: &'a str, tag: &'a str, wake: &'a Wake) -> BoxFuture<'a, Result<(), PushError>> {
+        Box::pin(async move {
+            if !matches!(wake, Wake::Call { .. }) {
+                return Err(PushError::Other("push gateway: VoIP pushes are for calls only".into()));
+            }
+            if self.known_unsupported() {
+                return Err(PushError::Other("push gateway: it sends no VoIP pushes".into()));
+            }
+            let body = request_body(token, tag, wake);
+            with_retries(|| {
+                let body = &body;
+                Box::pin(async move {
+                    match self.gw.post(&self.url, body).await {
+                        Ok(()) => Ok(()),
+                        Err((status, e)) => {
+                            if status == 404 || status == 501 {
+                                *self.unsupported.lock().unwrap() = Some(std::time::Instant::now());
+                            }
+                            Err(e)
+                        }
+                    }
+                })
+            })
+            .await
+        })
     }
 }
 
@@ -222,5 +291,37 @@ mod tests {
         let gw = GatewayClient::new(&base, "k").unwrap();
         gw.send("tok", "", &Wake::Message).await.unwrap();
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn voip_calls_go_to_their_own_address() {
+        let (base, seen) = serve(vec![(204, ""), (410, r#"{"error":"gone"}"#)]).await;
+        let gw = std::sync::Arc::new(GatewayClient::new(&base, "dpg_key").unwrap());
+        let voip = GatewayVoip::new(gw);
+        let call = Wake::Call { call_id: "c-1".into() };
+        voip.send("a1b2", "t", &call).await.unwrap();
+        assert!(matches!(voip.send("a1b2", "", &call).await, Err(PushError::InvalidToken(_))));
+        // Never a VoIP push for a message.
+        assert!(matches!(voip.send("a1b2", "", &Wake::Message).await, Err(PushError::Other(_))));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].path, "/v1/push/voip");
+        assert_eq!(seen[0].headers["authorization"], "Bearer dpg_key");
+        let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body, json!({"token": "a1b2", "tag": "t", "type": "call", "call_id": "c-1"}));
+    }
+
+    /// A gateway without VoIP (an older one answers 404, one without an Apple key 501) is
+    /// asked once, not for every call: the calls fall back to the ordinary push at once.
+    #[tokio::test]
+    async fn a_gateway_without_voip_is_asked_once() {
+        for code in [404u16, 501] {
+            let (base, seen) = serve(vec![(code, r#"{"error":"no"}"#), (204, "")]).await;
+            let voip = GatewayVoip::new(std::sync::Arc::new(GatewayClient::new(&base, "k").unwrap()));
+            let call = Wake::Call { call_id: "c".into() };
+            assert!(matches!(voip.send("a1b2", "", &call).await, Err(PushError::Other(_))));
+            assert!(matches!(voip.send("a1b2", "", &call).await, Err(PushError::Other(_))));
+            assert_eq!(seen.lock().unwrap().len(), 1, "HTTP {code}");
+        }
     }
 }

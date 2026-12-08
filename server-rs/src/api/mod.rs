@@ -243,6 +243,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/invites/join", post(invites::join))
         // Voice calls.
         .route("/v1/calls/ice", get(calls::ice_servers))
+        .route("/v1/calls/feedback", post(calls::feedback))
         // Attachments.
         .route("/v1/attachments", post(attachments::create))
         .route(

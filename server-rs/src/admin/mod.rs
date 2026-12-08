@@ -101,6 +101,8 @@ pub fn routes(st: &AppState) -> Router<AppState> {
         .route("/v1/admin/security", get(security))
         .route("/v1/admin/logs", get(logs))
         .route("/v1/admin/calls", get(calls))
+        .route("/v1/admin/calls/feedback", get(call_feedback))
+        .route("/v1/admin/retention", get(retention))
         .route_layer(from_fn_with_state(st.clone(), require_signature))
 }
 
@@ -1145,6 +1147,200 @@ async fn calls(State(st): State<AppState>) -> ApiResult {
     ))
 }
 
+// --- GET /calls/feedback --------------------------------------------------------------------
+
+/// Counts by stars (index 0 is one star) with their total and average.
+#[derive(Default, Clone, Copy)]
+struct Stars([i64; 5]);
+
+impl Stars {
+    fn add(&mut self, stars: usize, n: i64) {
+        if (1..=5).contains(&stars) {
+            self.0[stars - 1] += n;
+        }
+    }
+
+    fn total(&self) -> i64 {
+        self.0.iter().sum()
+    }
+
+    /// The average, to two decimals; null with no ratings.
+    fn average(&self) -> Value {
+        let total = self.total();
+        if total == 0 {
+            return Value::Null;
+        }
+        let sum: i64 = self.0.iter().enumerate().map(|(i, n)| (i as i64 + 1) * n).sum();
+        json!((sum as f64 * 100.0 / total as f64).round() / 100.0)
+    }
+
+    fn json(&self) -> Value {
+        json!({"total": self.total(), "average": self.average(), "stars": self.0})
+    }
+}
+
+/// The ratings of calls of the last `days` days from their rows of daily_stats
+/// (metrics::call_rating): (day, metric, value).
+fn call_feedback_summary(rows: &[(i64, String, i64)], first: i64, today: i64) -> Value {
+    let mut all = Stars::default();
+    let (mut audio, mut video) = (Stars::default(), Stars::default());
+    let mut systems: std::collections::BTreeMap<String, Stars> = Default::default();
+    let mut versions: std::collections::BTreeMap<(String, String), Stars> = Default::default();
+    let mut issues: std::collections::BTreeMap<String, i64> = Default::default();
+    let mut days: std::collections::BTreeMap<i64, Stars> = Default::default();
+    for (day, metric, value) in rows {
+        let parts: Vec<&str> = metric.split(':').collect();
+        match parts.as_slice() {
+            ["cf", kind, system, stars] => {
+                let stars = stars.parse().unwrap_or(0);
+                all.add(stars, *value);
+                if *kind == "v" { &mut video } else { &mut audio }.add(stars, *value);
+                systems.entry(system.to_string()).or_default().add(stars, *value);
+                days.entry(*day).or_default().add(stars, *value);
+            }
+            ["cv", system, version, stars] => {
+                versions.entry((system.to_string(), version.to_string())).or_default().add(stars.parse().unwrap_or(0), *value);
+            }
+            ["ci", _kind, _system, issue] => *issues.entry(issue.to_string()).or_default() += *value,
+            _ => {}
+        }
+    }
+    let systems: Vec<Value> = metrics::SYSTEMS
+        .iter()
+        .filter_map(|s| systems.get(*s).map(|v| json!({"system": s, "total": v.total(), "average": v.average(), "stars": v.0})))
+        .collect();
+    let mut versions: Vec<Value> = versions
+        .iter()
+        .map(|((s, v), st)| json!({"system": s, "version": v, "total": st.total(), "average": st.average()}))
+        .collect();
+    versions.sort_by_key(|v| std::cmp::Reverse(v["total"].as_i64().unwrap_or(0)));
+    versions.truncate(30);
+    let issues: Vec<Value> = metrics::CALL_ISSUES.iter().map(|i| json!({"issue": i, "count": issues.get(*i).copied().unwrap_or(0)})).collect();
+    let series: Vec<Value> = (first..=today)
+        .map(|d| {
+            let s = days.get(&d).copied().unwrap_or_default();
+            json!({"date": metrics::date_string(d), "total": s.total(), "average": s.average()})
+        })
+        .collect();
+    json!({
+        "days": today - first + 1,
+        "total": all.total(), "average": all.average(), "stars": all.0,
+        "audio": audio.json(), "video": video.json(),
+        "systems": systems, "versions": versions, "issues": issues, "series": series,
+    })
+}
+
+async fn call_feedback(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
+    let p = params(&q);
+    let days = int_param(&p, "days", 30, 1, 365)?;
+    metrics::flush(&st.db).await;
+    let today = metrics::day_of(crate::now_millis());
+    let first = today - days + 1;
+    let rows = sqlx::query(
+        "SELECT day, metric, value FROM daily_stats
+         WHERE day >= ? AND day <= ? AND (metric LIKE 'cf:%' OR metric LIKE 'cv:%' OR metric LIKE 'ci:%')",
+    )
+    .bind(first)
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let rows: Vec<(i64, String, i64)> = rows.iter().map(|r| (r.i64("day"), r.string("metric"), r.i64("value"))).collect();
+    Ok(reply(StatusCode::OK, call_feedback_summary(&rows, first, today)))
+}
+
+// --- GET /retention -------------------------------------------------------------------------
+
+/// The accounts registered on one day: how many registered (accounts deleted since included),
+/// and how many of them were seen again 7 and 30 days or more after they registered.
+#[derive(Clone, Copy, Default)]
+struct DayCohort {
+    day: i64,
+    registered: i64,
+    seen_7: i64,
+    seen_30: i64,
+}
+
+/// Retention by week of registration (Monday to Sunday, UTC), newest first. A day counts for
+/// the 7-day figure once all of its accounts are at least 7 days old (and so for 30): the
+/// `eligible_*` numbers are the registrations of those days, the `retained_*` the ones seen
+/// again that late or later.
+fn retention_weeks(cohorts: &[DayCohort], today: i64, weeks: i64) -> Value {
+    // 1970-01-05 (day 4) was a Monday.
+    let week_of = |day: i64| (day + 3).div_euclid(7);
+    let this_week = week_of(today);
+    let mut out = Vec::new();
+    let mut sum = [0i64; 5];
+    for w in (this_week - weeks + 1..=this_week).rev() {
+        let (from, to) = (w * 7 - 3, w * 7 + 3);
+        let mut v = [0i64; 5];
+        for c in cohorts.iter().filter(|c| week_of(c.day) == w) {
+            v[0] += c.registered;
+            if today > c.day + 7 {
+                v[1] += c.registered;
+                v[2] += c.seen_7.min(c.registered);
+            }
+            if today > c.day + 30 {
+                v[3] += c.registered;
+                v[4] += c.seen_30.min(c.registered);
+            }
+        }
+        for i in 0..5 {
+            sum[i] += v[i];
+        }
+        out.push(json!({
+            "from": metrics::date_string(from), "to": metrics::date_string(to), "registered": v[0],
+            "eligible_7": v[1], "retained_7": v[2], "eligible_30": v[3], "retained_30": v[4],
+        }));
+    }
+    json!({
+        "weeks": out,
+        "total": {"registered": sum[0], "eligible_7": sum[1], "retained_7": sum[2], "eligible_30": sum[3], "retained_30": sum[4]},
+    })
+}
+
+/// How many new accounts still use the service 7 and 30 days after they registered. Computed
+/// from what the server already holds: when each account was created and when it was last
+/// connected. Nothing new is recorded for it.
+async fn retention(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
+    let p = params(&q);
+    let weeks = int_param(&p, "weeks", 12, 1, 52)?;
+    metrics::flush(&st.db).await;
+    let today = metrics::day_of(crate::now_millis());
+    let first = (today + 3).div_euclid(7) * 7 - 3 - (weeks - 1) * 7;
+    let mut days: std::collections::BTreeMap<i64, DayCohort> = Default::default();
+    // The accounts that still exist, by the day they registered. An account counts as seen from
+    // the last connection of any of its devices.
+    let rows = sqlx::query(
+        "SELECT CAST(a.created_at DIV 86400000 AS SIGNED) AS day, COUNT(*) AS n,
+                CAST(COALESCE(SUM(GREATEST(COALESCE(a.last_seen_at, 0), COALESCE(d.seen, 0)) >= a.created_at + 604800000), 0) AS SIGNED) AS s7,
+                CAST(COALESCE(SUM(GREATEST(COALESCE(a.last_seen_at, 0), COALESCE(d.seen, 0)) >= a.created_at + 2592000000), 0) AS SIGNED) AS s30
+         FROM accounts a
+         LEFT JOIN (SELECT account_id, MAX(last_seen_at) AS seen FROM devices GROUP BY account_id) d ON d.account_id = a.id
+         WHERE a.created_at >= ? GROUP BY day",
+    )
+    .bind(first * 86_400_000)
+    .fetch_all(&st.db)
+    .await?;
+    for r in rows {
+        let day = r.i64("day");
+        days.insert(day, DayCohort { day, registered: r.i64("n"), seen_7: r.i64("s7"), seen_30: r.i64("s30") });
+    }
+    // The registrations of each day as counted when they happened: an account deleted since
+    // then still counts as one that registered (and was not retained).
+    let rows = sqlx::query("SELECT day, value FROM daily_stats WHERE metric = 'registrations' AND day >= ? AND day <= ?")
+        .bind(first)
+        .bind(today)
+        .fetch_all(&st.db)
+        .await?;
+    for r in rows {
+        let day = r.i64("day");
+        let c = days.entry(day).or_insert(DayCohort { day, ..Default::default() });
+        c.registered = c.registered.max(r.i64("value"));
+    }
+    let cohorts: Vec<DayCohort> = days.into_values().collect();
+    Ok(reply(StatusCode::OK, retention_weeks(&cohorts, today, weeks)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,5 +1393,62 @@ mod tests {
         assert!(is_admin_path("/v1/admin/overview"));
         assert!(is_admin_path("/v1/admin"));
         assert!(!is_admin_path("/v1/administrator"));
+    }
+    #[test]
+    fn call_ratings_are_summed_by_kind_system_and_day() {
+        let rows = vec![
+            (100, "cf:a:android:5".to_string(), 3),
+            (100, "cf:v:android:1".to_string(), 1),
+            (101, "cf:a:windows:4".to_string(), 2),
+            (101, "cv:windows:0.2.18:4".to_string(), 2),
+            (101, "ci:v:android:frozen".to_string(), 1),
+            (101, "ci:a:windows:echo".to_string(), 2),
+            (101, "registrations".to_string(), 9),
+        ];
+        let v = call_feedback_summary(&rows, 100, 102);
+        assert_eq!(v["total"], 6);
+        assert_eq!(v["stars"], json!([1, 0, 0, 2, 3]));
+        assert_eq!(v["average"], json!(4.0));
+        assert_eq!(v["audio"], json!({"total": 5, "average": 4.6, "stars": [0, 0, 0, 2, 3]}));
+        assert_eq!(v["video"]["average"], json!(1.0));
+        assert_eq!(v["systems"][0]["system"], "android");
+        assert_eq!(v["systems"][0]["total"], 4);
+        assert_eq!(v["systems"][1], json!({"system": "windows", "total": 2, "average": 4.0, "stars": [0, 0, 0, 2, 0]}));
+        assert_eq!(v["versions"], json!([{"system": "windows", "version": "0.2.18", "total": 2, "average": 4.0}]));
+        let echo = v["issues"].as_array().unwrap().iter().find(|i| i["issue"] == "echo").unwrap();
+        assert_eq!(echo["count"], 2);
+        assert_eq!(v["series"].as_array().unwrap().len(), 3);
+        assert_eq!(v["series"][2], json!({"date": metrics::date_string(102), "total": 0, "average": null}));
+        // No ratings at all: zeros and no average.
+        let none = call_feedback_summary(&[], 100, 100);
+        assert_eq!(none["total"], 0);
+        assert_eq!(none["average"], Value::Null);
+    }
+
+    #[test]
+    fn retention_counts_only_the_days_that_are_old_enough() {
+        // Days that leave 4 when divided by 7 are Mondays (1970-01-05 was day 4): 19996, 20031, 20038.
+        let today = 20_040;
+        let c = |day, registered, seen_7, seen_30| DayCohort { day, registered, seen_7, seen_30 };
+        let cohorts = [c(19_996, 10, 4, 2), c(20_002, 5, 5, 1), c(20_031, 8, 3, 0), c(20_033, 6, 1, 0), c(20_040, 2, 0, 0)];
+        let v = retention_weeks(&cohorts, today, 7);
+        let weeks = v["weeks"].as_array().unwrap();
+        assert_eq!(weeks.len(), 7);
+        // Newest first: the week of today (day 20038 is its Monday).
+        assert_eq!(weeks[0]["from"], metrics::date_string(20_038));
+        assert_eq!(weeks[0]["registered"], 2);
+        assert_eq!(weeks[0]["eligible_7"], 0);
+        // The week before: day 20031 is more than 7 days old, day 20033 is exactly 7 (not yet).
+        assert_eq!(weeks[1]["registered"], 8 + 6);
+        assert_eq!(weeks[1]["eligible_7"], 8);
+        assert_eq!(weeks[1]["retained_7"], 3);
+        assert_eq!(weeks[1]["eligible_30"], 0);
+        // The oldest week: both days are old enough for both figures.
+        assert_eq!(weeks[6]["from"], metrics::date_string(19_996));
+        assert_eq!(weeks[6], json!({
+            "from": metrics::date_string(19_996), "to": metrics::date_string(20_002), "registered": 15,
+            "eligible_7": 15, "retained_7": 9, "eligible_30": 15, "retained_30": 3,
+        }));
+        assert_eq!(v["total"], json!({"registered": 31, "eligible_7": 23, "retained_7": 12, "eligible_30": 15, "retained_30": 3}));
     }
 }

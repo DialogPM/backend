@@ -18,6 +18,9 @@
 //!
 //! Environment: CHATAPP_FCM_CREDENTIALS_FILE (required), CHATAPP_PUSH_GATEWAY_KEYS_FILE
 //! (required), CHATAPP_LISTEN_ADDR (default ":8080"), CHATAPP_LOG_LEVEL, CHATAPP_LOG_FORMAT.
+//! With CHATAPP_APNS_KEY_FILE, CHATAPP_APNS_KEY_ID and CHATAPP_APNS_TEAM_ID (and
+//! CHATAPP_APNS_TOPIC, CHATAPP_APNS_SANDBOX; as for the server) it also sends the calls of
+//! iPhones as VoIP pushes: POST /v1/push/voip.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,9 +37,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tracing::{debug, info, warn};
 
+use crate::push::apns::Apns;
 use crate::push::fcm::Fcm;
 use crate::push::gateway::valid_key;
-use crate::push::{valid_call_id, valid_tag, PushError, Wake, MAX_TOKEN_LEN};
+use crate::push::{valid_call_id, valid_tag, AttemptError, PushError, Wake, MAX_TOKEN_LEN, MAX_VOIP_TOKEN_LEN};
 
 pub const USAGE: &str = "usage:
   chatserver push-gateway
@@ -281,6 +285,8 @@ struct Usage {
 
 pub(crate) struct Gateway {
     fcm: Fcm,
+    /// Apple's VoIP service, when the gateway has the apps' APNs key.
+    voip: Option<Apns>,
     keys_file: PathBuf,
     loaded: Mutex<Loaded>,
     usage: Mutex<HashMap<String, Usage>>,
@@ -293,9 +299,10 @@ enum Admit {
 }
 
 impl Gateway {
-    pub(crate) fn new(fcm: Fcm, keys_file: &Path) -> Result<Arc<Gateway>, String> {
+    pub(crate) fn new(fcm: Fcm, voip: Option<Apns>, keys_file: &Path) -> Result<Arc<Gateway>, String> {
         let gw = Gateway {
             fcm,
+            voip,
             keys_file: keys_file.to_path_buf(),
             loaded: Mutex::new(Loaded { stamp: None, by_hash: HashMap::new() }),
             usage: Mutex::new(HashMap::new()),
@@ -404,6 +411,15 @@ fn retry_later(status: StatusCode, error: &str, secs: u64) -> Response {
 }
 
 async fn push(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle(&gw, &headers, &body, false).await
+}
+
+/// A call for an iPhone, as a VoIP push: "token" is the device's VoIP (PushKit) token.
+async fn push_voip(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle(&gw, &headers, &body, true).await
+}
+
+async fn handle(gw: &Gateway, headers: &HeaderMap, body: &[u8], voip: bool) -> Response {
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -416,10 +432,20 @@ async fn push(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -
     if key.disabled {
         return answer(StatusCode::FORBIDDEN, "this key is turned off");
     }
-    let Ok(req) = serde_json::from_slice::<PushRequest>(&body) else {
+    // Said before the request is read: a server learns it with its first call.
+    if voip && gw.voip.is_none() {
+        return answer(StatusCode::NOT_IMPLEMENTED, "this gateway sends no VoIP pushes");
+    }
+    let Ok(req) = serde_json::from_slice::<PushRequest>(body) else {
         return answer(StatusCode::BAD_REQUEST, "malformed request");
     };
-    if req.token.is_empty() || req.token.len() > MAX_TOKEN_LEN || !req.token.bytes().all(|c| c.is_ascii_graphic()) {
+    let token_ok = if voip {
+        // An APNs device token is hex.
+        req.token.len() <= MAX_VOIP_TOKEN_LEN && req.token.bytes().all(|c| c.is_ascii_hexdigit())
+    } else {
+        req.token.len() <= MAX_TOKEN_LEN && req.token.bytes().all(|c| c.is_ascii_graphic())
+    };
+    if req.token.is_empty() || !token_ok {
         return answer(StatusCode::BAD_REQUEST, "malformed token");
     }
     if !req.tag.is_empty() && !valid_tag(&req.tag) {
@@ -430,14 +456,22 @@ async fn push(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -
         "call" if valid_call_id(&req.call_id) => Wake::Call { call_id: req.call_id },
         _ => return answer(StatusCode::BAD_REQUEST, "type must be \"message\", or \"call\" with a call_id"),
     };
+    // Apple ends VoIP delivery to an app that gets VoIP pushes which are not calls.
+    if voip && wake == Wake::Message {
+        return answer(StatusCode::BAD_REQUEST, "a VoIP push is for a call only");
+    }
     if let Admit::Limited(secs) = gw.admit(&key, Instant::now(), unix_now() / 86_400) {
         return retry_later(StatusCode::TOO_MANY_REQUESTS, "over this key's quota", secs);
     }
     // One attempt: the asking server retries a temporary failure itself.
-    match gw.fcm.try_send(&req.token, &req.tag, &wake).await {
+    let sent: Result<(), AttemptError> = match gw.voip.as_ref().filter(|_| voip) {
+        Some(apns) => apns.try_send(&req.token, &req.tag, &wake).await,
+        None => gw.fcm.try_send(&req.token, &req.tag, &wake).await,
+    };
+    match sent {
         Ok(()) => {
             gw.count(&key.name, true);
-            debug!(key = %key.name, "push gateway: sent");
+            debug!(key = %key.name, voip, "push gateway: sent");
             StatusCode::NO_CONTENT.into_response()
         }
         Err((_, _, PushError::InvalidToken(_))) => {
@@ -447,7 +481,7 @@ async fn push(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -
         Err((temporary, retry_after, PushError::Other(e))) => {
             gw.count(&key.name, false);
             // The provider's error names neither the token nor the device.
-            warn!(key = %key.name, error = %e, "push gateway: push failed");
+            warn!(key = %key.name, voip, error = %e, "push gateway: push failed");
             if temporary {
                 retry_later(StatusCode::SERVICE_UNAVAILABLE, "temporary failure", retry_after.as_secs())
             } else {
@@ -498,6 +532,7 @@ pub(crate) fn router(gw: Arc<Gateway>) -> Router {
     Router::new()
         .route("/", get(front_page))
         .route("/v1/push", post(push))
+        .route("/v1/push/voip", post(push_voip))
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(gw)
@@ -550,6 +585,27 @@ fn keys_file() -> Result<PathBuf, String> {
     Ok(PathBuf::from(path))
 }
 
+/// The apps' APNs key, with the settings of the server (config.rs): none without
+/// CHATAPP_APNS_KEY_FILE.
+fn apns_from_env() -> Result<Option<Apns>, String> {
+    let file = env("CHATAPP_APNS_KEY_FILE");
+    if file.is_empty() {
+        return Ok(None);
+    }
+    let (key_id, team_id) = (env("CHATAPP_APNS_KEY_ID"), env("CHATAPP_APNS_TEAM_ID"));
+    let id_ok = |v: &str| v.len() == 10 && v.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !id_ok(&key_id) || !id_ok(&team_id) {
+        return Err("CHATAPP_APNS_KEY_FILE requires CHATAPP_APNS_KEY_ID and CHATAPP_APNS_TEAM_ID (10 characters each)".into());
+    }
+    let topic = Some(env("CHATAPP_APNS_TOPIC")).filter(|t| !t.is_empty()).unwrap_or_else(|| "pm.dialog.chat.voip".into());
+    if !topic.ends_with(".voip") || topic.len() <= 5 {
+        return Err(format!("CHATAPP_APNS_TOPIC: {topic:?} must be the bundle id followed by \".voip\""));
+    }
+    let sandbox = matches!(env("CHATAPP_APNS_SANDBOX").to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    let key = std::fs::read(&file).map_err(|e| format!("read CHATAPP_APNS_KEY_FILE: {e}"))?;
+    Apns::new(&key, &key_id, &team_id, &topic, sandbox).map(Some)
+}
+
 async fn serve() -> Result<(), String> {
     init_logging();
     let creds_file = env("CHATAPP_FCM_CREDENTIALS_FILE");
@@ -559,8 +615,10 @@ async fn serve() -> Result<(), String> {
     let creds = std::fs::read(&creds_file).map_err(|e| format!("read CHATAPP_FCM_CREDENTIALS_FILE: {e}"))?;
     let fcm = Fcm::new(&creds).map_err(|e| format!("push notifications: {e}"))?;
     let project = fcm.project_id().to_string();
+    let voip = apns_from_env()?;
+    let voip_topic = voip.as_ref().map(|a| a.topic().to_string()).unwrap_or_default();
     let keys_file = keys_file()?;
-    let gw = Gateway::new(fcm, &keys_file)?;
+    let gw = Gateway::new(fcm, voip, &keys_file)?;
     let listen = Some(env("CHATAPP_LISTEN_ADDR")).filter(|a| !a.is_empty()).unwrap_or_else(|| ":8080".into());
     let addr = crate::listen_addr(&listen);
     let listener = crate::bind(&addr).map_err(|e| format!("listen {addr}: {e}"))?;
@@ -575,6 +633,11 @@ async fn serve() -> Result<(), String> {
             }
         })
     };
+    if voip_topic.is_empty() {
+        info!("VoIP call pushes disabled (CHATAPP_APNS_KEY_FILE not set): iPhone calls arrive as a notification");
+    } else {
+        info!(topic = %voip_topic, "VoIP call pushes enabled");
+    }
     info!(addr = %listen, project_id = %project, keys = gw.reload(false).unwrap_or(0), "push gateway listening");
     axum::serve(listener, router(gw.clone()))
         .with_graceful_shutdown(shutdown_signal())
@@ -599,7 +662,7 @@ pub async fn run(cmd: Command) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::push::gateway::GatewayClient;
+    use crate::push::gateway::{GatewayClient, GatewayVoip};
     use crate::push::testutil::{serve as fake, Seen};
     use crate::push::Notifier;
     use serde_json::json;
@@ -689,12 +752,28 @@ mod tests {
         keys: PathBuf,
         url: String,
         fcm_seen: Arc<Mutex<Vec<Seen>>>,
+        apns_seen: Arc<Mutex<Vec<Seen>>>,
         gw: Arc<Gateway>,
     }
 
+    const APNS_KEY: &[u8] = include_bytes!("push/testdata/test-apns.p8");
+    const VOIP_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
     /// A gateway on a local port in front of a scripted stand-in for FCM.
     async fn setup(fcm_script: Vec<(u16, &'static str)>) -> Setup {
+        setup_with(fcm_script, None).await
+    }
+
+    /// With `apns_script`, the gateway also has an APNs key, in front of a stand-in for APNs.
+    async fn setup_with(fcm_script: Vec<(u16, &'static str)>, apns_script: Option<Vec<(u16, &'static str)>>) -> Setup {
         let (fcm_base, fcm_seen) = fake(fcm_script).await;
+        let mut apns_seen = Arc::new(Mutex::new(Vec::new()));
+        let mut apns = None;
+        if let Some(script) = apns_script {
+            let (base, seen) = fake(script).await;
+            apns_seen = seen;
+            apns = Some(Apns::with_endpoint(APNS_KEY, "ABC123DEFG", "ABCDE12345", "pm.dialog.chat.voip", &base).unwrap());
+        }
         let creds = json!({
             "type": "service_account",
             "project_id": "dialog-test",
@@ -707,14 +786,14 @@ mod tests {
         let fcm = Fcm::with_endpoint(creds.as_bytes(), &fcm_base).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let keys = dir.path().join("keys.json");
-        let gw = Gateway::new(fcm, &keys).unwrap();
+        let gw = Gateway::new(fcm, apns, &keys).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = router(gw.clone());
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Setup { _dir: dir, keys, url, fcm_seen, gw }
+        Setup { _dir: dir, keys, url, fcm_seen, apns_seen, gw }
     }
 
     fn add(s: &Setup, name: &str, per_minute: u32, per_day: u32) -> String {
@@ -733,8 +812,12 @@ mod tests {
     }
 
     async fn post(s: &Setup, key: &str, body: &str) -> (u16, String, Option<String>) {
+        post_to(s, "/v1/push", key, body).await
+    }
+
+    async fn post_to(s: &Setup, path: &str, key: &str, body: &str) -> (u16, String, Option<String>) {
         let resp = reqwest::Client::new()
-            .post(format!("{}/v1/push", s.url))
+            .post(format!("{}{path}", s.url))
             .bearer_auth(key)
             .header("content-type", "application/json")
             .body(body.to_string())
@@ -895,5 +978,73 @@ mod tests {
         let client = GatewayClient::new(&s.url, &key).unwrap();
         client.send("tok", "", &Wake::Message).await.unwrap();
         assert_eq!(fcm_pushes(&s).len(), 2, "one attempt per request at the gateway");
+    }
+
+    /// A call for an iPhone: the server's VoIP notifier, through the gateway, to APNs, as
+    /// the same VoIP push a server with an APNs key of its own sends.
+    #[tokio::test]
+    async fn iphone_calls_ring_through_the_gateway() {
+        let s = setup_with(vec![(200, "{}")], Some(vec![(200, ""), (410, r#"{"reason":"Unregistered"}"#)])).await;
+        let key = add(&s, "chris", 100, 100);
+        let voip = GatewayVoip::new(Arc::new(GatewayClient::new(&s.url, &key).unwrap()));
+        let call = Wake::Call { call_id: "c-1".into() };
+        voip.send(VOIP_TOKEN, "tag1", &call).await.unwrap();
+        {
+            let seen = s.apns_seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].path, format!("/3/device/{VOIP_TOKEN}"));
+            assert_eq!(seen[0].headers["apns-push-type"], "voip");
+            assert_eq!(seen[0].headers["apns-topic"], "pm.dialog.chat.voip");
+            let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+            assert_eq!(body, json!({"aps": {}, "type": "call", "call_id": "c-1", "p": "tag1"}));
+        }
+        // A token Apple no longer knows: the server is told to forget it, without the token.
+        match voip.send(VOIP_TOKEN, "", &call).await {
+            Err(PushError::InvalidToken(m)) => assert!(!m.contains(VOIP_TOKEN)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(fcm_pushes(&s).is_empty(), "a VoIP push never goes to the other provider");
+    }
+
+    #[tokio::test]
+    async fn voip_requests_are_checked_like_the_others() {
+        let s = setup_with(vec![(200, "{}")], Some(vec![(200, "")])).await;
+        let key = add(&s, "chris", 1, 100);
+        let call = format!(r#"{{"token":"{VOIP_TOKEN}","type":"call","call_id":"c-1"}}"#);
+        assert_eq!(post_to(&s, "/v1/push/voip", "dpg_not-a-key", &call).await.0, 401);
+        let long = format!(r#"{{"token":"{}","type":"call","call_id":"c"}}"#, "a".repeat(MAX_VOIP_TOKEN_LEN + 1));
+        for body in [
+            // Not a call: Apple ends VoIP delivery to an app that gets such pushes.
+            format!(r#"{{"token":"{VOIP_TOKEN}","type":"message"}}"#),
+            format!(r#"{{"token":"{VOIP_TOKEN}","type":"call"}}"#),
+            // Not an APNs token (it would become part of the address asked from Apple).
+            r#"{"token":"../x","type":"call","call_id":"c"}"#.to_string(),
+            r#"{"token":"fcm:token_1","type":"call","call_id":"c"}"#.to_string(),
+            long,
+        ] {
+            assert_eq!(post_to(&s, "/v1/push/voip", &key, &body).await.0, 400, "{body}");
+        }
+        assert!(s.apns_seen.lock().unwrap().is_empty());
+        // The same quota as the other pushes of the key.
+        assert_eq!(post_to(&s, "/v1/push/voip", &key, &call).await.0, 204);
+        assert_eq!(post_to(&s, "/v1/push/voip", &key, &call).await.0, 429);
+        assert_eq!(post(&s, &key, r#"{"token":"tok","type":"message"}"#).await.0, 429);
+        assert_eq!(s.apns_seen.lock().unwrap().len(), 1);
+    }
+
+    /// A gateway without an APNs key says so, and the server stops asking: its calls go out
+    /// as ordinary pushes.
+    #[tokio::test]
+    async fn a_gateway_without_an_apns_key_sends_no_voip() {
+        let s = setup(vec![(200, "{}")]).await;
+        let key = add(&s, "chris", 100, 100);
+        let call = format!(r#"{{"token":"{VOIP_TOKEN}","type":"call","call_id":"c-1"}}"#);
+        let (status, text, _) = post_to(&s, "/v1/push/voip", &key, &call).await;
+        assert_eq!(status, 501);
+        assert!(text.contains("no VoIP"));
+        assert_eq!(post_to(&s, "/v1/push/voip", "dpg_not-a-key", &call).await.0, 401);
+        let voip = GatewayVoip::new(Arc::new(GatewayClient::new(&s.url, &key).unwrap()));
+        assert!(matches!(voip.send(VOIP_TOKEN, "", &Wake::Call { call_id: "c".into() }).await, Err(PushError::Other(_))));
+        assert!(fcm_pushes(&s).is_empty());
     }
 }

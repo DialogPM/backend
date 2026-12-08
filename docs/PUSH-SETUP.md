@@ -7,7 +7,8 @@ server logs `FCM push disabled` / `APNs VoIP call pushes disabled`, `/v1/info` r
 
 A server used with the **published** Dialog apps cannot have these credentials: they belong
 to whoever published the apps. Such a server asks a push gateway instead, with two settings
-and nothing from this checklist: see [PUSH-GATEWAY.md](PUSH-GATEWAY.md).
+and nothing from this checklist, the VoIP pushes of iPhone calls included: see
+[PUSH-GATEWAY.md](PUSH-GATEWAY.md).
 
 ## How it works (privacy model)
 

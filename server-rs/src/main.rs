@@ -214,11 +214,16 @@ async fn run() -> Result<(), String> {
         _ => None,
     };
 
+    // With a gateway and no APNs key of its own, the calls of iPhones go through it too.
+    let mut gateway_voip: Option<Arc<dyn push::Notifier>> = None;
     let fcm: Option<Arc<dyn push::Notifier>> = if !cfg.push_gateway_url.is_empty() {
-        let gateway = push::gateway::GatewayClient::new(&cfg.push_gateway_url, &cfg.push_gateway_key)
-            .map_err(|e| format!("push gateway: {e}"))?;
+        let gateway = Arc::new(
+            push::gateway::GatewayClient::new(&cfg.push_gateway_url, &cfg.push_gateway_key)
+                .map_err(|e| format!("push gateway: {e}"))?,
+        );
         info!(provider = "gateway", host = %gateway.host(), "push notifications enabled");
-        Some(Arc::new(gateway))
+        gateway_voip = Some(Arc::new(push::gateway::GatewayVoip::new(gateway.clone())));
+        Some(gateway)
     } else if cfg.fcm_credentials_file.is_empty() {
         info!("FCM push disabled (neither CHATAPP_FCM_CREDENTIALS_FILE nor CHATAPP_PUSH_GATEWAY_URL is set)");
         None
@@ -234,8 +239,12 @@ async fn run() -> Result<(), String> {
         Some(Arc::new(fcm))
     };
     let voip: Option<Arc<dyn push::Notifier>> = if cfg.apns_key_file.is_empty() {
-        info!("APNs VoIP call pushes disabled (CHATAPP_APNS_KEY_FILE not set)");
-        None
+        if gateway_voip.is_some() {
+            info!(provider = "gateway", "VoIP call pushes enabled (if the gateway sends them)");
+        } else {
+            info!("APNs VoIP call pushes disabled (CHATAPP_APNS_KEY_FILE not set)");
+        }
+        gateway_voip
     } else {
         let key = std::fs::read(&cfg.apns_key_file)
             .map_err(|e| format!("read CHATAPP_APNS_KEY_FILE: {e}"))?;

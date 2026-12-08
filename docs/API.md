@@ -772,7 +772,8 @@ the conversation: only "new messages" or "incoming call" with the call id, plus 
 opaque push tag. The app then connects, fetches and decrypts locally. Setup: docs/PUSH-SETUP.md.
 
 A server without FCM credentials (one used with the published apps, whose credentials belong
-to their publisher) can ask a push gateway to send the same pushes: docs/PUSH-GATEWAY.md.
+to their publisher) can ask a push gateway to send the same pushes, the VoIP pushes of
+iPhone calls included: docs/PUSH-GATEWAY.md.
 
 `PUT /v1/devices/current/push` (auth)
 
@@ -910,12 +911,33 @@ first device that answers is the target of every later signal and tells its sibl
 (`to_own_devices`) to stop ringing. The server never sees call content or metadata beyond
 normal message envelopes.
 
+A call from someone whose conversation is not accepted yet (a message request) rings for its
+first three calls, through the relay only, so that a person who only wants to talk can reach
+the other by calling; the receiving app counts them for good, per caller. From the fourth on
+the call does not ring: it is recorded as missed and the caller gets `hangup` with reason
+`need_permission`. Answering a call accepts the conversation, as calling back does. More than
+three new calls a minute from such a caller are dropped without a trace.
+
 `GET /v1/calls/ice` (auth) → `{ "ice_servers": [RTCIceServer...], "ttl": 43200 }`. TURN
 entries carry short-lived coturn REST credentials (see server/README.md). Empty when the
 server has no TURN/STUN configured.
 
+`POST /v1/calls/feedback` (auth) `{ "stars": 1..5, "video": false, "issues": ["echo"], "version": "0.2.18" }`
+→ 204. How a call was, as the person answered when the app asked (the apps ask after a 1:1
+call that connected and lasted at least 10 seconds: after the first one, then at most once
+in four such calls and once a day). `issues` (optional) are what went wrong, each one of
+`cut` (the sound cut out), `echo`, `silent` (one side could not hear the other), `delay`,
+`noise`, `frozen` (the picture froze), `blurry`, `dropped` (the call ended by itself), `slow`
+(it took long to connect); an unknown one is refused (400). `version` (optional) is the
+app's version; anything that is not a plain version number is left out. The server adds the
+rating to the day's totals (table `daily_stats`: by audio or video, by the system of the
+device that sent it, by version, by stars, and the issues ticked) and keeps nothing else:
+not the account, not the call, not who was in it. The request is authenticated only so
+that the totals cannot be filled from outside; 12 ratings an hour per device.
+
 Client commands (core): `call_signal`, `record_call` (call history entry in the
-conversation, system event `call` with value `{"status", "duration_ms"}`), `get_ice_servers`;
+conversation, system event `call` with value `{"status", "duration_ms"}`), `get_ice_servers`,
+`call_feedback`;
 event `call_signal`. An offer older than 60 s on arrival is recorded as a missed call instead
 of ringing.
 

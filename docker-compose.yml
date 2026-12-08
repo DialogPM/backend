@@ -117,6 +117,12 @@ services:
       CHATAPP_LISTEN_ADDR: ":8080"
       CHATAPP_FCM_CREDENTIALS_FILE: ${CHATAPP_FCM_CREDENTIALS_FILE:-}
       CHATAPP_PUSH_GATEWAY_KEYS_FILE: /var/lib/push-gateway/keys.json
+      # Optional: the calls of iPhones as VoIP pushes (the same settings as the server's).
+      CHATAPP_APNS_KEY_FILE: ${CHATAPP_APNS_KEY_FILE:-}
+      CHATAPP_APNS_KEY_ID: ${CHATAPP_APNS_KEY_ID:-}
+      CHATAPP_APNS_TEAM_ID: ${CHATAPP_APNS_TEAM_ID:-}
+      CHATAPP_APNS_TOPIC: ${CHATAPP_APNS_TOPIC:-pm.dialog.chat.voip}
+      CHATAPP_APNS_SANDBOX: ${CHATAPP_APNS_SANDBOX:-false}
       CHATAPP_LOG_LEVEL: ${CHATAPP_LOG_LEVEL:-info}
     ports:
       - "${CHATAPP_PUSH_GATEWAY_PUBLISH:-127.0.0.1:8090}:8080"

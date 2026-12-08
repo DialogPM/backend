@@ -176,18 +176,38 @@ pub(crate) fn voip_body(tag: &str, call_id: &str) -> String {
     b.to_string()
 }
 
+impl Apns {
+    /// Checks `token` and `wake`, and gives the body of the push.
+    fn prepare(token: &str, tag: &str, wake: &Wake) -> Result<String, PushError> {
+        let Wake::Call { call_id } = wake else {
+            // Apple ends VoIP delivery to apps that do not report a call for each push.
+            return Err(PushError::Other("apns: VoIP pushes are for calls only".into()));
+        };
+        // An APNs device token is hex; anything else cannot be put in the URL path.
+        if token.is_empty() || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(PushError::InvalidToken("apns: malformed device token".into()));
+        }
+        Ok(voip_body(tag, call_id))
+    }
+
+    /// One attempt (a second one when APNs refused the provider token, with a new one), with
+    /// the outcome as the retry policy sees it: for the push gateway, whose asking server
+    /// retries by itself.
+    pub(crate) async fn try_send(&self, token: &str, tag: &str, wake: &Wake) -> Result<(), AttemptError> {
+        let body = Self::prepare(token, tag, wake).map_err(|e| (false, Duration::ZERO, e))?;
+        match self.send_once(token, &body, false).await {
+            Err((true, _, PushError::Other(m))) if m.contains("ProviderToken") => {
+                self.send_once(token, &body, true).await
+            }
+            r => r,
+        }
+    }
+}
+
 impl Notifier for Apns {
     fn send<'a>(&'a self, token: &'a str, tag: &'a str, wake: &'a Wake) -> BoxFuture<'a, Result<(), PushError>> {
         Box::pin(async move {
-            let Wake::Call { call_id } = wake else {
-                // Apple ends VoIP delivery to apps that do not report a call for each push.
-                return Err(PushError::Other("apns: VoIP pushes are for calls only".into()));
-            };
-            // An APNs device token is hex; anything else cannot be put in the URL path.
-            if token.is_empty() || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err(PushError::InvalidToken("apns: malformed device token".into()));
-            }
-            let body = voip_body(tag, call_id);
+            let body = Self::prepare(token, tag, wake)?;
             let refresh = std::sync::atomic::AtomicBool::new(false);
             with_retries(|| {
                 let again = refresh.swap(false, std::sync::atomic::Ordering::SeqCst);
