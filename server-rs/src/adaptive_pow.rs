@@ -79,7 +79,10 @@ pub async fn run(st: AppState) {
         LAST_HOUR.store(count, Ordering::Relaxed);
         let s = st.settings.get();
         let extra = EXTRA_BITS.load(Ordering::Relaxed);
-        if !s.pow_adaptive || s.pow_bits == 0 {
+        // Not where the rate limits are off (the test suites and the load test): their many
+        // registrations in an hour are not an attack, and the harder puzzle made the clients
+        // of the last tests of a run too slow to connect.
+        if !s.pow_adaptive || s.pow_bits == 0 || st.cfg.disable_rate_limits {
             if extra != 0 {
                 EXTRA_BITS.store(0, Ordering::Relaxed);
                 CHANGED_AT.store(now, Ordering::Relaxed);

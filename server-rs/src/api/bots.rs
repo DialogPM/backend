@@ -293,7 +293,7 @@ async fn username_free(tx: &mut Transaction<'_, MySql>, username: &str) -> Resul
     if crate::admin::usernames::is_blocked(tx, username).await? {
         return Ok(false);
     }
-    if super::username::alias_owner(tx, username).await?.is_some() {
+    if super::username::alias_owner(tx, username).await?.is_some() || super::group_names::name_is_group(tx, username).await? {
         return Ok(false);
     }
     // Locking reads: an account taking the same name at the same moment is seen, or waits.

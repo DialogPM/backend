@@ -85,6 +85,28 @@ pub async fn create_device(
     let device_id = (1..=MAX_DEVICE_ID)
         .find(|id| !used.contains(id))
         .ok_or_else(too_many_devices)?;
+    insert_device(tx, account, device_id, d).await
+}
+
+/// The first device of an account created in this same transaction: nothing to look up (the
+/// account cannot be banned and has no devices), and above all nothing to lock. The locking
+/// read of `create_device` finds no rows for a new account and so locks a gap of the index,
+/// which the inserts of other registrations running at the same time then wait on, each for
+/// the other: under a wave of registrations MySQL ended some of them as deadlocks.
+async fn create_first_device(
+    tx: &mut Transaction<'_, MySql>,
+    account: &str,
+    d: &DeviceInfo,
+) -> Result<(i64, String), ApiError> {
+    insert_device(tx, account, 1, d).await
+}
+
+async fn insert_device(
+    tx: &mut Transaction<'_, MySql>,
+    account: &str,
+    device_id: i64,
+    d: &DeviceInfo,
+) -> Result<(i64, String), ApiError> {
     let (token, hash) = ids::new_token();
     let now = crate::now_millis();
     sqlx::query!(
@@ -210,7 +232,7 @@ pub async fn register(
     )
     .execute(&mut *tx)
     .await?;
-    let (device_id, token) = create_device(&st, &mut tx, &account_id, device).await?;
+    let (device_id, token) = create_first_device(&mut tx, &account_id, device).await?;
     tx.commit().await?;
     crate::metrics::bump(crate::metrics::REGISTRATIONS, 1);
     if let Some(country) = st.client_country(&headers, peer) {
@@ -218,7 +240,7 @@ pub async fn register(
     }
     info!(account = %account_id, "account registered");
     // Into the key transparency log right away, so contacts can verify the key at once.
-    crate::keytrans::sequence_now(&st.db).await;
+    crate::keytrans::sequence_now(&st.db, &account_id, &req.identity_key, now).await;
     Ok(reply(
         StatusCode::OK,
         json!({"account_id": account_id, "number": number, "device_id": device_id, "token": token}),
@@ -642,7 +664,8 @@ async fn restore_deleted(st: &AppState, req: &RecoverRequest, kdf: &str, device:
     let (device_id, token) = create_device(st, &mut tx, &old.account_id, device).await?;
     tx.commit().await?;
     info!(account = %old.account_id, "account restored after its deletion for inactivity");
-    crate::keytrans::sequence_now(&st.db).await;
+    // (An account that comes back keeps the leaf it has: nothing is appended then.)
+    crate::keytrans::sequence_now(&st.db, &old.account_id, &old.identity_key, now).await;
     Ok(reply(
         StatusCode::OK,
         json!({
@@ -723,7 +746,7 @@ const SELECT_AUTH_KEY: &str = "SELECT auth_key_hash FROM accounts WHERE id = ?";
 const SELECT_AUTH_KEY_LOCKED: &str = "SELECT auth_key_hash FROM accounts WHERE id = ? FOR UPDATE";
 
 /// Checks the current password auth key of the account (403 on mismatch).
-async fn verify_auth_key<'e, E>(
+pub(super) async fn verify_auth_key<'e, E>(
     st: &AppState,
     db: E,
     account: &str,
@@ -1099,16 +1122,14 @@ pub async fn verify_phone(State(st): State<AppState>, p: Principal, body: Body) 
             .execute(&mut *tx)
             .await?;
     }
-    // A verified number is findable through other users' phone contacts by default (the user
-    // can turn this off with PUT /v1/account/discoverable).
-    sqlx::query!(
-        "UPDATE accounts SET phone = ?, phone_hash = ?, discoverable_by_phone = 1 WHERE id = ?",
-        &req.phone,
-        &phone_hash,
-        &p.account
-    )
-    .execute(&mut *tx)
-    .await?;
+    // A verified number is findable by others (search box, their phone contacts) only once
+    // the owner turns that on with PUT /v1/account/discoverable: verifying it changes nothing.
+    sqlx::query("UPDATE accounts SET phone = ?, phone_hash = ? WHERE id = ?")
+        .bind(&req.phone)
+        .bind(&phone_hash)
+        .bind(&p.account)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!("DELETE FROM phone_codes WHERE account_id = ?", &p.account)
         .execute(&mut *tx)
         .await?;

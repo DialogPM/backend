@@ -555,7 +555,11 @@ pub async fn websocket(
     // After the system was stored: the day's totals name it.
     count_active(&st, &p.account, p.device, st.client_country(&headers, peer)).await;
     let hub = st.hub.clone();
+    // The library's read buffer is 128 KiB by default, taken whole for every socket when it
+    // opens: 10 000 people connected held 1.4 GiB for it alone. What a client writes here is
+    // small (acknowledgements, pings, presence); a larger frame is read in several steps.
     ws.max_message_size(256 << 10)
+        .read_buffer_size(4 << 10)
         .on_upgrade(move |socket| hub.serve(socket, p.account, p.device, p.token_hash, privacy == "nobody", active))
 }
 

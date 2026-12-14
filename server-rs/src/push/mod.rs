@@ -318,6 +318,9 @@ async fn send_one(n: &Notifiers, db: &MySqlPool, key: &Key) {
             Ok(()) => {
                 crate::metrics::PUSHES_SENT.add(1);
                 debug!(account, device, provider, "push sent");
+                // Not bounded by the send timeout.
+                let (db, account) = (db.clone(), account.to_string());
+                tokio::spawn(async move { mark_push_ok(&db, &account, device).await });
                 return;
             }
             Err(PushError::InvalidToken(e)) => {
@@ -333,6 +336,27 @@ async fn send_one(n: &Notifiers, db: &MySqlPool, key: &Key) {
                 warn!(account, device, provider, error = %e, "push failed")
             }
         }
+    }
+}
+
+/// How often at most the day of the last accepted wake-up is written for a device.
+const PUSH_OK_EVERY_MS: i64 = 6 * 3_600_000;
+
+/// A provider accepted a wake-up for the device: the app is still installed there, so the
+/// maintenance job does not take the device for an abandoned one (jobs.rs).
+async fn mark_push_ok(db: &MySqlPool, account: &str, device: i64) {
+    let now = crate::now_millis();
+    if let Err(e) = sqlx::query(
+        "UPDATE devices SET push_ok_at = ? WHERE account_id = ? AND device_id = ? AND COALESCE(push_ok_at, 0) < ?",
+    )
+    .bind(now)
+    .bind(account)
+    .bind(device)
+    .bind(now - PUSH_OK_EVERY_MS)
+    .execute(db)
+    .await
+    {
+        error!(account, device, error = %e, "push: mark accepted");
     }
 }
 

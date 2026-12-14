@@ -200,7 +200,12 @@ pub struct Rules {
     /// Shared by challenge and recover.
     pub recover_ip: Rule,
     pub directory_number: Rule,
+    /// `POST /v1/directory/phones` requests per account.
     pub directory_phones: Rule,
+    /// Phone hashes looked up per account (all requests together, `POST /v1/directory/phones`):
+    /// SHA-256 of a phone number is reversible by trying every number, so this bounds how much
+    /// of the phone directory one account can test.
+    pub directory_phone_hashes: Rule,
     pub phone_code: Rule,
     /// Per device, every authenticated request.
     pub authenticated_user: Rule,
@@ -293,6 +298,9 @@ impl Rules {
             recover_ip: Rule::new(10, min(60)),
             directory_number: Rule::new(60, min(1)),
             directory_phones: Rule::new(10, min(60)),
+            // A large address book (a few thousand numbers) in a day; nowhere near the millions
+            // of numbers of a country.
+            directory_phone_hashes: Rule::new(3000, min(24 * 60)),
             phone_code: Rule::new(5, min(60)),
             authenticated_user: Rule::new(600, min(1)),
             sealed_ip: Rule::new(600, min(1)),
@@ -509,7 +517,8 @@ mod tests {
         for (name, r) in [
             ("register_ip", d.register_ip), ("login_ip", d.login_ip), ("login_number", d.login_number),
             ("recover_ip", d.recover_ip), ("directory_number", d.directory_number),
-            ("directory_phones", d.directory_phones), ("phone_code", d.phone_code),
+            ("directory_phones", d.directory_phones), ("directory_phone_hashes", d.directory_phone_hashes),
+            ("phone_code", d.phone_code),
             ("authenticated_user", d.authenticated_user), ("sealed_ip", d.sealed_ip),
             ("sealed_keys_ip", d.sealed_keys_ip), ("password_account", d.password_account),
             ("totp_daily", d.totp_daily), ("phone_number", d.phone_number),

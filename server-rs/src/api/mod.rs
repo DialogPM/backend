@@ -11,16 +11,19 @@ pub mod accounts;
 pub mod attachments;
 pub mod bots;
 pub mod calls;
+pub mod cors;
 pub mod devices;
 pub mod directory;
 pub mod group_bans;
 pub mod groups;
 pub mod groups_v2;
+pub mod group_names;
 pub mod invites;
 pub mod keytrans;
 pub mod keys;
 pub mod messages;
 pub mod operator;
+pub mod passkeys;
 pub mod provisioning;
 pub mod push;
 pub mod sealed;
@@ -91,6 +94,11 @@ pub fn router(st: AppState) -> Router {
             post(accounts::recover_challenge),
         )
         .route("/v1/auth/recover", post(accounts::recover))
+        // Recovery with a passkey (optional).
+        .route("/v1/auth/passkey/challenge", post(passkeys::challenge))
+        .route("/v1/auth/passkey", post(passkeys::assert))
+        .route("/v1/account/passkeys", get(passkeys::list).post(passkeys::add))
+        .route("/v1/account/passkeys/{id}", delete(passkeys::remove))
         .route("/v1/auth/link", post(provisioning::link_device))
         .route(
             "/v1/account",
@@ -172,6 +180,7 @@ pub fn router(st: AppState) -> Router {
             get(username::directory_username),
         )
         .route("/v1/directory/phones", post(directory::phones))
+        .route("/v1/directory/phone", post(directory::phone_post))
         .route("/v1/directory/phone/{hash}", get(directory::phone))
         // Profiles.
         .route("/v1/profile", put(directory::put_profile))
@@ -239,6 +248,11 @@ pub fn router(st: AppState) -> Router {
             "/v1/groups/{group_id}/bans/{account_id}",
             delete(group_bans::delete_ban),
         )
+        .route(
+            "/v1/groups/{group_id}/public",
+            put(group_names::put_name).delete(group_names::delete_name),
+        )
+        .route("/v1/directory/group/{name}", get(group_names::directory_group))
         .route("/v1/invites/lookup", post(invites::lookup))
         .route("/v1/invites/join", post(invites::join))
         // Voice calls.
@@ -264,6 +278,8 @@ pub fn router(st: AppState) -> Router {
         .route("/healthz", get(health))
         // Admin API (docs/ADMIN-API.md; empty unless CHATAPP_ADMIN_PUBLIC_KEYS is set).
         .merge(crate::admin::routes(&st))
+        // Map tiles (anonymous, cached; tiles.rs). Sets its own Cache-Control.
+        .merge(crate::tiles::router(st.tiles.clone()))
         .fallback(fallback)
         // Go's mux answers an unknown method with the catch-all 404, not 405.
         .method_not_allowed_fallback(fallback)
@@ -282,13 +298,16 @@ pub fn router(st: AppState) -> Router {
         ))
         .layer(axum::middleware::from_fn(log_request))
         .layer(axum::middleware::from_fn_with_state(st.clone(), crate::admin::cors))
+        // Web clients on the origins of CHATAPP_WEB_ORIGINS (api/cors.rs).
+        .layer(axum::middleware::from_fn_with_state(st.clone(), cors::cors))
         // Bodies are limited per endpoint by the handlers themselves.
         .layer(DefaultBodyLimit::disable())
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
-        .layer(SetResponseHeaderLayer::overriding(
+        // Only map tiles set a Cache-Control of their own; everything else is no-store.
+        .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
@@ -403,14 +422,26 @@ async fn retry_deadlocks(req: axum::extract::Request, next: axum::middleware::Ne
 
 /// Debug log of every request (never the query string: the WebSocket token may be there).
 async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let (method, mut path, start) = (req.method().clone(), req.uri().path().to_string(), std::time::Instant::now());
-    // A Bot API path carries the bot's token: never logged.
-    if let Some(rest) = path.strip_prefix("/bot/") {
-        path = format!("/bot/<token>/{}", rest.split_once('/').map(|(_, m)| m).unwrap_or(""));
-    }
+    let (method, path, start) = (req.method().clone(), loggable_path(req.uri().path()), std::time::Instant::now());
     let resp = next.run(req).await;
     tracing::debug!(%method, %path, status = resp.status().as_u16(), duration_ms = start.elapsed().as_millis() as u64, "request");
     resp
+}
+
+/// A request path as it may be logged: a Bot API path carries the bot's token, an older app's
+/// phone lookup the hash of a phone number (reversible): neither is ever logged.
+fn loggable_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/bot/") {
+        return format!("/bot/<token>/{}", rest.split_once('/').map(|(_, m)| m).unwrap_or(""));
+    }
+    if path.starts_with("/v1/directory/phone/") {
+        return "/v1/directory/phone/<hash>".into();
+    }
+    // A tile is a place (the area of a shared location).
+    if path.starts_with("/v1/tiles/") {
+        return "/v1/tiles/<tile>".into();
+    }
+    path.to_string()
 }
 
 async fn fallback() -> ApiError {
@@ -450,7 +481,16 @@ async fn info(State(st): State<AppState>) -> Response {
     if let Some(v) = s.client_versions_json() {
         body["client_versions"] = v;
     }
+    // Map tiles through this server (GET /v1/tiles/...); absent when off.
+    if let Some(v) = tiles_info(st.tiles.as_ref()) {
+        body["tiles"] = v;
+    }
     reply(StatusCode::OK, body)
+}
+
+/// The `tiles` key of GET /v1/info: `{"max_zoom", "attribution"}`, None when tiles are off.
+pub fn tiles_info(tiles: Option<&std::sync::Arc<crate::tiles::Tiles>>) -> Option<serde_json::Value> {
+    tiles.map(|t| t.info())
 }
 
 async fn health(State(st): State<AppState>) -> ApiResult {
@@ -538,6 +578,15 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
         assert!(body.is_empty());
+    }
+
+    #[test]
+    fn secrets_in_paths_are_not_logged() {
+        assert_eq!(loggable_path("/bot/123:abc/sendMessage"), "/bot/<token>/sendMessage");
+        assert_eq!(loggable_path("/v1/directory/phone/q2VX0dLz0r8"), "/v1/directory/phone/<hash>");
+        assert_eq!(loggable_path("/v1/directory/phones"), "/v1/directory/phones");
+        assert_eq!(loggable_path("/v1/messages"), "/v1/messages");
+        assert_eq!(loggable_path("/v1/tiles/17/70000/45000.png"), "/v1/tiles/<tile>");
     }
 
     #[test]

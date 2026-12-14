@@ -23,6 +23,7 @@ mod settings;
 mod sms;
 mod state;
 mod storage;
+mod tiles;
 mod totp;
 mod validate;
 mod ws;
@@ -274,6 +275,19 @@ async fn run() -> Result<(), String> {
         ratelimit::Rules::defaults()
     };
 
+    let tiles = match tiles::Settings::from_config(&cfg) {
+        Some(s) => {
+            let t = tiles::Tiles::new(s)?;
+            t.start();
+            info!(max_zoom = cfg.tiles_max_zoom, "map tiles enabled (GET /v1/tiles)");
+            Some(t)
+        }
+        None => {
+            info!("map tiles disabled (CHATAPP_TILES_UPSTREAM is empty)");
+            None
+        }
+    };
+
     let sealed =
         sealed::Issuer::new(&cfg.server_secret).map_err(|e| format!("sealed sender keys: {e}"))?;
     let hub = ws::Hub::new(pool.clone());
@@ -295,6 +309,7 @@ async fn run() -> Result<(), String> {
         admin,
         uploads: Default::default(),
         geoip,
+        tiles,
     }));
 
     let app = api::router(st.clone());
@@ -388,9 +403,14 @@ async fn serve(listener: tokio::net::TcpListener, app: axum::Router, hub: Arc<ws
             _ = &mut signal => break,
         };
         let _ = stream.set_nodelay(true);
-        let svc = app.clone().layer(axum::Extension(axum::extract::ConnectInfo(peer)));
-        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            svc.clone().oneshot(req.map(axum::body::Body::new))
+        // The peer's address goes onto each request, where the handlers look for it. It used
+        // to be a layer added to the router for every connection, which builds every route of
+        // the router again: about a thousand allocations and 250 KiB for each open connection
+        // (4 000 connections held 1 GiB), and that work again at every reconnection.
+        let app = app.clone();
+        let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            app.clone().oneshot(req.map(axum::body::Body::new))
         });
         let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).into_owned();
         let conn = graceful.watch(conn);

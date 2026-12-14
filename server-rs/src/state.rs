@@ -40,6 +40,8 @@ pub struct Inner {
     pub uploads: crate::api::attachments::UploadSlots,
     /// Countries of addresses, for daily totals only (geoip.rs).
     pub geoip: crate::geoip::Shared,
+    /// Map tiles through this server (tiles.rs); None when off.
+    pub tiles: Option<Arc<crate::tiles::Tiles>>,
 }
 
 #[derive(Clone)]

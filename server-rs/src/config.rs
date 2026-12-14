@@ -17,6 +17,9 @@ pub struct Config {
     pub minio_region: String,
 
     pub server_name: String,
+    /// Relying party id of the passkeys used for account recovery: the domain the apps are
+    /// associated with (its /.well-known files name them), not this server's address.
+    pub passkey_rp_id: String,
     pub server_secret: String,
     pub registration_enabled: bool,
 
@@ -95,6 +98,30 @@ pub struct Config {
     /// JSON file `{"last_at": ms, "size_bytes": n}` written by the backup script; shown in the
     /// admin overview.
     pub backup_status_file: String,
+
+    /// Map tiles served through this server (tiles.rs, docs/API.md "Map tiles"): the upstream
+    /// URL template with {z}, {x} and {y}; empty turns the feature off.
+    pub tiles_upstream: String,
+    /// Directory of the tile cache.
+    pub tiles_cache_dir: String,
+    /// Size cap of the tile cache in MiB; the least recently used tiles go first.
+    pub tiles_cache_max_mb: i64,
+    /// Highest zoom served (0..=19); clients over-zoom above it.
+    pub tiles_max_zoom: i64,
+    /// Attribution clients show under the map.
+    pub tiles_attribution: String,
+    /// User-Agent sent to the upstream (never the client's).
+    pub tiles_user_agent: String,
+    /// A cached tile is fresh for max(upstream lifetime, this many days).
+    pub tiles_min_ttl_days: i64,
+    /// Tile requests per client IP and minute (cached or not).
+    pub tiles_per_ip_per_minute: i64,
+    /// Upstream fetches per minute, all clients together.
+    pub tiles_upstream_per_minute: i64,
+    /// Origins of web clients allowed to call the client API from a browser
+    /// (CHATAPP_WEB_ORIGINS, comma-separated, e.g. "https://web.dialog.pm"); empty: no CORS
+    /// headers, browsers on other origins are refused (api/cors.rs).
+    pub web_origins: Vec<String>,
 }
 
 impl Default for Config {
@@ -110,6 +137,7 @@ impl Default for Config {
             minio_use_ssl: false,
             minio_region: String::new(),
             server_name: "Dialog".into(),
+            passkey_rp_id: "dialog.pm".into(),
             server_secret: String::new(),
             registration_enabled: true,
             max_devices: 6,
@@ -149,6 +177,16 @@ impl Default for Config {
             log_format: "text".into(),
             admin_public_keys: Vec::new(),
             backup_status_file: String::new(),
+            tiles_upstream: "https://tile.openstreetmap.org/{z}/{x}/{y}.png".into(),
+            tiles_cache_dir: "data/tiles".into(),
+            tiles_cache_max_mb: 1024,
+            tiles_max_zoom: 17,
+            tiles_attribution: "© OpenStreetMap contributors".into(),
+            tiles_user_agent: format!("Dialog-tile-cache/{} (+https://dialog.pm)", crate::api::VERSION),
+            tiles_min_ttl_days: 7,
+            tiles_per_ip_per_minute: 600,
+            tiles_upstream_per_minute: 300,
+            web_origins: Vec::new(),
         }
     }
 }
@@ -212,6 +250,7 @@ impl Config {
         boolean!("CHATAPP_MINIO_USE_SSL", c.minio_use_ssl);
         string!("CHATAPP_MINIO_REGION", c.minio_region);
         string!("CHATAPP_SERVER_NAME", c.server_name);
+        string!("CHATAPP_PASSKEY_RP_ID", c.passkey_rp_id);
         if let Some(v) = lookup("CHATAPP_SERVER_SECRET") {
             c.server_secret = v;
         }
@@ -306,6 +345,39 @@ impl Config {
             }
         }
         string!("CHATAPP_BACKUP_STATUS_FILE", c.backup_status_file);
+        // Set and empty: map tiles off (unset keeps the default upstream).
+        if let Some(v) = lookup("CHATAPP_TILES_UPSTREAM") {
+            c.tiles_upstream = v.trim().to_string();
+        }
+        if !c.tiles_upstream.is_empty() {
+            if let Err(e) = crate::tiles::check_upstream(&c.tiles_upstream) {
+                errs.push(format!("CHATAPP_TILES_UPSTREAM: {e}"));
+            }
+        }
+        string!("CHATAPP_TILES_CACHE_DIR", c.tiles_cache_dir);
+        integer!("CHATAPP_TILES_CACHE_MAX_MB", c.tiles_cache_max_mb, 1, 1 << 30);
+        if let Some(v) = get("CHATAPP_TILES_MAX_ZOOM") {
+            match v.parse::<i64>() {
+                Ok(n) => c.tiles_max_zoom = n.clamp(0, 19),
+                Err(_) => errs.push("CHATAPP_TILES_MAX_ZOOM: must be an integer (0 to 19)".into()),
+            }
+        }
+        string!("CHATAPP_TILES_ATTRIBUTION", c.tiles_attribution);
+        string!("CHATAPP_TILES_USER_AGENT", c.tiles_user_agent);
+        if reqwest::header::HeaderValue::from_str(&c.tiles_user_agent).is_err() {
+            errs.push("CHATAPP_TILES_USER_AGENT: not a valid header value".into());
+        }
+        integer!("CHATAPP_TILES_MIN_TTL_DAYS", c.tiles_min_ttl_days, 1, 365);
+        integer!("CHATAPP_TILES_PER_IP_PER_MINUTE", c.tiles_per_ip_per_minute, 0, 1_000_000);
+        integer!("CHATAPP_TILES_UPSTREAM_PER_MINUTE", c.tiles_upstream_per_minute, 1, 100_000);
+        if let Some(v) = get("CHATAPP_WEB_ORIGINS") {
+            for o in split_list(&v) {
+                match crate::api::cors::parse_origin(&o) {
+                    Some(o) => c.web_origins.push(o),
+                    None => errs.push(format!("CHATAPP_WEB_ORIGINS: {o:?} is not an origin (scheme://host[:port])")),
+                }
+            }
+        }
         if let Some(v) = get("CHATAPP_LOG_LEVEL") {
             match parse_slog_level(&v) {
                 Some(l) => c.log_level = l.into(),
@@ -459,10 +531,42 @@ mod tests {
         assert_eq!(c.inactive_device_days, 30);
         assert_eq!(c.registration_pow_bits, 20);
         assert!(Config::load(env(&[("CHATAPP_MAX_DEVICES", "500")])).is_err());
+        assert_eq!(c.tiles_upstream, "https://tile.openstreetmap.org/{z}/{x}/{y}.png");
+        assert_eq!(c.tiles_max_zoom, 17);
+        assert_eq!(c.tiles_cache_max_mb, 1024);
         assert_eq!(parse_slog_level("INFO+4"), Some("warn"));
         assert_eq!(parse_slog_level("debug"), Some("debug"));
         assert_eq!(parse_slog_level("error-1"), Some("warn"));
         assert_eq!(parse_slog_level("loud"), None);
+    }
+
+    #[test]
+    fn tile_settings() {
+        let base = [
+            ("CHATAPP_MYSQL_DSN", "u:p@tcp(h:3306)/db"),
+            ("CHATAPP_SERVER_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("CHATAPP_MINIO_ACCESS_KEY", "a"),
+            ("CHATAPP_MINIO_SECRET_KEY", "b"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            Config::load(env(&v))
+        };
+        // Set and empty: off.
+        assert_eq!(with(&[("CHATAPP_TILES_UPSTREAM", "")]).unwrap().tiles_upstream, "");
+        assert_eq!(with(&[("CHATAPP_TILES_UPSTREAM", "  ")]).unwrap().tiles_upstream, "");
+        // Clamped zoom.
+        assert_eq!(with(&[("CHATAPP_TILES_MAX_ZOOM", "25")]).unwrap().tiles_max_zoom, 19);
+        assert_eq!(with(&[("CHATAPP_TILES_MAX_ZOOM", "-3")]).unwrap().tiles_max_zoom, 0);
+        assert!(with(&[("CHATAPP_TILES_MAX_ZOOM", "x")]).is_err());
+        assert!(with(&[("CHATAPP_TILES_UPSTREAM", "https://tiles.example.org/{z}/{x}/{y}.png")]).is_ok());
+        assert!(with(&[("CHATAPP_TILES_UPSTREAM", "http://127.0.0.1:8081/{z}/{x}/{y}.png")]).is_ok());
+        assert!(with(&[("CHATAPP_TILES_UPSTREAM", "http://tiles.example.org/{z}/{x}/{y}.png")]).is_err());
+        assert!(with(&[("CHATAPP_TILES_UPSTREAM", "https://tiles.example.org/{z}/{x}.png")]).is_err());
+        assert!(with(&[("CHATAPP_TILES_UPSTREAM", "https://{s}.tiles.example.org/{z}/{x}/{y}.png")]).is_err());
+        assert!(with(&[("CHATAPP_TILES_UPSTREAM", "ftp://tiles.example.org/{z}/{x}/{y}.png")]).is_err());
+        assert!(with(&[("CHATAPP_TILES_USER_AGENT", "bad\nagent")]).is_err());
     }
 
     #[test]

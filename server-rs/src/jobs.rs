@@ -190,30 +190,37 @@ pub async fn run_once(st: &AppState) {
 /// Unlinks devices not seen since `cutoff`, except the most recently active device of each
 /// account (an account is never left without a device by this job; that device can still
 /// be unlinked by the user or replaced by recovery).
+///
+/// A device whose push provider accepted a wake-up since `cutoff` is kept too: a phone that
+/// only shows notifications does not talk to the server (iOS shows them without starting the
+/// app), and its owner may live on another device for weeks. The provider says when the app
+/// is gone, and the token is cleared then, so such a device stops being kept.
 async fn unlink_inactive_devices(st: &AppState, cutoff: i64) -> Result<usize, sqlx::Error> {
-    let rows = sqlx::query!(
-        "SELECT d.account_id AS `account_id: String`, d.device_id AS `device_id: i64` FROM devices d
-         WHERE d.last_seen_at < ? AND EXISTS (
+    let rows = sqlx::query(
+        "SELECT d.account_id, d.device_id FROM devices d
+         WHERE d.last_seen_at < ? AND COALESCE(d.push_ok_at, 0) < ? AND EXISTS (
              SELECT 1 FROM devices o WHERE o.account_id = d.account_id AND o.device_id <> d.device_id
                AND (o.last_seen_at > d.last_seen_at
                     OR (o.last_seen_at = d.last_seen_at AND o.device_id < d.device_id)))
          LIMIT ?",
-        cutoff,
-        CLEANUP_BATCH
     )
+    .bind(cutoff)
+    .bind(cutoff)
+    .bind(CLEANUP_BATCH)
     .fetch_all(&st.db)
     .await?;
     let mut n = 0;
     for r in rows {
-        let (account, device) = (r.account_id, r.device_id);
+        let (account, device) = (r.string("account_id"), r.i64("device_id"));
         // Re-checked: the device may have come back since the SELECT. Cascades to keys and
         // queued envelopes.
-        let res = sqlx::query!(
-            "DELETE FROM devices WHERE account_id = ? AND device_id = ? AND last_seen_at < ?",
-            &account,
-            device,
-            cutoff
+        let res = sqlx::query(
+            "DELETE FROM devices WHERE account_id = ? AND device_id = ? AND last_seen_at < ? AND COALESCE(push_ok_at, 0) < ?",
         )
+        .bind(&account)
+        .bind(device)
+        .bind(cutoff)
+        .bind(cutoff)
         .execute(&st.db)
         .await?;
         if res.rows_affected() == 0 {

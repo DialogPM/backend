@@ -383,6 +383,15 @@ impl KtLog {
 /// Appends a leaf for every account that has none (contiguous indices, serialized by the
 /// `kt_state` row lock). Returns how many were appended.
 pub async fn sequence(db: &MySqlPool) -> Result<u64, sqlx::Error> {
+    // Looked for first without the log's lock: nearly always there is nothing to append (a
+    // registration appends its own leaf, `sequence_account`), and this search reads every
+    // account. Under the lock it would hold up the registrations for as long as it takes.
+    let pending = sqlx::query("SELECT 1 FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM kt_leaves l WHERE l.account_id = a.id) LIMIT 1")
+        .fetch_optional(db)
+        .await?;
+    if pending.is_none() {
+        return Ok(0);
+    }
     let mut appended = 0u64;
     loop {
         let mut tx = db.begin().await?;
@@ -427,11 +436,42 @@ pub async fn sequence(db: &MySqlPool) -> Result<u64, sqlx::Error> {
     }
 }
 
-/// Sequences now (after a registration); failures are retried by the background sequencer.
-pub async fn sequence_now(db: &MySqlPool) {
+/// Appends the leaf of one account, if it has none: the same as `sequence` does for it, without
+/// the search through every account. The log's lock is held for three single-row statements,
+/// so a wave of registrations queues here only for as long as those take, whatever the number
+/// of accounts (searching all of them after each registration made every registration slower
+/// than the one before: 68 a second at 17 000 accounts, on a machine that does 2 000 at none).
+async fn sequence_account(db: &MySqlPool, account_id: &str, identity_key: &[u8], created_at: i64) -> Result<(), sqlx::Error> {
+    use sqlx::Row;
+    let mut tx = db.begin().await?;
+    let size: i64 = match sqlx::query("SELECT size FROM kt_state WHERE id = 1 FOR UPDATE").fetch_optional(&mut *tx).await? {
+        Some(r) => r.try_get(0)?,
+        None => {
+            sqlx::query("INSERT INTO kt_state (id, size) VALUES (1, 0)").execute(&mut *tx).await?;
+            0
+        }
+    };
+    // Under the lock: the periodic sequencer may have got to this account first.
+    let has = sqlx::query("SELECT 1 FROM kt_leaves WHERE account_id = ? LIMIT 1").bind(account_id).fetch_optional(&mut *tx).await?;
+    if has.is_none() {
+        sqlx::query("INSERT INTO kt_leaves (idx, account_id, identity_key, created_at) VALUES (?, ?, ?, ?)")
+            .bind(size)
+            .bind(account_id)
+            .bind(identity_key)
+            .bind(created_at)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE kt_state SET size = ? WHERE id = 1").bind(size + 1).execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
+/// Sequences an account right after its registration, so that contacts can verify its key at
+/// once; failures are retried by the background sequencer.
+pub async fn sequence_now(db: &MySqlPool, account_id: &str, identity_key: &[u8], created_at: i64) {
     for attempt in 0..3u64 {
-        match sequence(db).await {
-            Ok(_) => return,
+        match sequence_account(db, account_id, identity_key, created_at).await {
+            Ok(()) => return,
             Err(e) if crate::db::is_retryable(&e) => tokio::time::sleep(Duration::from_millis(20 * (attempt + 1))).await,
             Err(e) => {
                 tracing::warn!(error = %e, "key transparency: sequencing failed");

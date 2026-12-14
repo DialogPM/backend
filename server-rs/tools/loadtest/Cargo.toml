@@ -1,0 +1,22 @@
+# A load generator for the chat server (see src/main.rs and ../../../scripts/load-test.sh).
+# A package of its own, outside the server's: nothing here is built into the server or its image.
+[package]
+name = "dialog-loadtest"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+base64 = "0.22"
+rand = "0.9"
+
+[profile.release]
+debug = false

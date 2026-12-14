@@ -125,6 +125,10 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         include_str!("../migrations/0026_username_reservations_account.sql"),
     ),
     (27, "0027_bot_updates_message.sql", include_str!("../migrations/0027_bot_updates_message.sql")),
+    (28, "0028_account_passkeys.sql", include_str!("../migrations/0028_account_passkeys.sql")),
+    (29, "0029_phone_discovery_opt_in.sql", include_str!("../migrations/0029_phone_discovery_opt_in.sql")),
+    (30, "0030_group_names.sql", include_str!("../migrations/0030_group_names.sql")),
+    (31, "0031_device_push_ok.sql", include_str!("../migrations/0031_device_push_ok.sql")),
 ];
 
 /// Parses a go-sql-driver style DSN (`user:pass@tcp(host:port)/db?params`) so existing

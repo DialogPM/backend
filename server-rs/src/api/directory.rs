@@ -15,6 +15,7 @@ use crate::auth::Principal;
 use crate::db::{placeholders, RowExt};
 use crate::error::{bad_request, not_found, too_large, ApiResult};
 use crate::ids;
+use crate::ratelimit::{Limiter, Rules};
 use crate::state::AppState;
 use crate::validate::{
     b64, optional_attachment_id, parse_json, path_uuid, MAX_JSON_BODY, MAX_PHONE_HASHES,
@@ -95,7 +96,8 @@ pub async fn by_account(
 }
 
 /// Finds one account by the SHA-256 of its phone number (search box), only if the owner keeps
-/// the number findable.
+/// the number findable. Older apps: the hash is in the path, which proxies may log; current
+/// apps use [`phone_post`].
 pub async fn phone(
     State(st): State<AppState>,
     p: Principal,
@@ -110,7 +112,34 @@ pub async fn phone(
         Ok(h) if h.len() == PHONE_HASH_LEN => h,
         _ => return Err(bad_request("hash must be a base64url SHA-256 value")),
     };
-    let row = sqlx::query!("SELECT id AS `id: String`, number AS `number: String`, identity_key, username AS `username: String` FROM accounts WHERE phone_hash = ? AND discoverable_by_phone = 1", &hash)
+    phone_entry(&st, &hash).await
+}
+
+#[derive(Deserialize)]
+struct PhoneRequest {
+    #[serde(default)]
+    hash: String,
+}
+
+/// [`phone`] with the hash in the body (`{"hash": "<base64 or base64url SHA-256>"}`), so it
+/// is not in any URL a proxy or access log keeps. Same budget and answer.
+pub async fn phone_post(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
+    st.rate_limit(
+        &format!("dir-number:acct:{}", p.account),
+        st.limits.directory_number,
+    )?;
+    let req: PhoneRequest = parse_json(body, MAX_JSON_BODY).await?;
+    let hash = b64::decode(&req.hash)
+        .or_else(|| RAW_URL_LENIENT.decode(req.hash.trim_end_matches('=')).ok())
+        .filter(|h| h.len() == PHONE_HASH_LEN)
+        .ok_or_else(|| bad_request("hash must be a base64 SHA-256 value"))?;
+    phone_entry(&st, &hash).await
+}
+
+/// The directory entry of the account with this phone hash, if its owner made it findable.
+/// The hash is only compared: never stored, never logged.
+async fn phone_entry(st: &AppState, hash: &[u8]) -> ApiResult {
+    let row = sqlx::query!("SELECT id AS `id: String`, number AS `number: String`, identity_key, username AS `username: String` FROM accounts WHERE phone_hash = ? AND discoverable_by_phone = 1", hash)
         .fetch_optional(&st.db)
         .await?;
     let Some(r) = row else {
@@ -141,11 +170,19 @@ struct PhoneMatch {
     number: String,
 }
 
+/// Whether `account` may look up `hashes` more phone hashes now: one request of the
+/// `directory_phones` budget and `hashes` of the `directory_phone_hashes` budget. On refusal,
+/// how long until it may.
+pub(crate) fn phone_lookup_allowed(limiter: &Limiter, rules: &Rules, account: &str, hashes: usize) -> Result<(), std::time::Duration> {
+    limiter.allow(&format!("dir-phones:acct:{account}"), rules.directory_phones)?;
+    let n = u32::try_from(hashes).unwrap_or(u32::MAX);
+    limiter.allow_n(&format!("dir-phone-hashes:acct:{account}"), rules.directory_phone_hashes, n)
+}
+
+/// Contact discovery. The hashes are compared with the accounts that made their verified number
+/// findable and dropped with the request: never stored, never logged (only the counts would
+/// be, and are not).
 pub async fn phones(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
-    st.rate_limit(
-        &format!("dir-phones:acct:{}", p.account),
-        st.limits.directory_phones,
-    )?;
     let req: PhonesRequest = parse_json(body, MAX_JSON_BODY).await?;
     // Decoded like Go's [][]byte: null entries are empty, bad base64 fails the whole body.
     let mut hashes = Vec::with_capacity(req.hashes.len());
@@ -171,6 +208,10 @@ pub async fn phones(State(st): State<AppState>, p: Principal, body: Body) -> Api
             unique.push(h);
         }
     }
+    phone_lookup_allowed(&st.limiter, &st.limits, &p.account, unique.len()).map_err(|wait| {
+        crate::metrics::rate_limited("dir-phones");
+        crate::error::rate_limited(wait)
+    })?;
     let mut matches = Vec::new();
     if !unique.is_empty() {
         // phone_hash is only set for verified phones.
@@ -247,4 +288,41 @@ pub async fn get_profile(
         profile["badge"] = badge;
     }
     Ok(reply(StatusCode::OK, profile))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The phone lookup budget: requests and hashes per account, separately for each account.
+    #[test]
+    fn phone_lookups_are_limited_per_account() {
+        let rules = Rules::defaults();
+        let limiter = Limiter::new();
+        let budget = rules.directory_phone_hashes.burst as usize;
+        assert!(budget <= 5000, "a day's budget is an address book, not a country");
+        // An address book in batches of 1000 within the day's budget.
+        let mut left = budget;
+        while left > 0 {
+            let n = left.min(MAX_PHONE_HASHES);
+            assert!(phone_lookup_allowed(&limiter, &rules, "a", n).is_ok());
+            left -= n;
+        }
+        // Then not one more hash today, however small the request.
+        let wait = phone_lookup_allowed(&limiter, &rules, "a", 1).unwrap_err();
+        assert!(wait > std::time::Duration::from_secs(1));
+        // Another account has its own budget.
+        assert!(phone_lookup_allowed(&limiter, &rules, "b", MAX_PHONE_HASHES).is_ok());
+        // Many tiny requests run out of the request budget first.
+        let limiter = Limiter::new();
+        for _ in 0..rules.directory_phones.burst {
+            assert!(phone_lookup_allowed(&limiter, &rules, "c", 1).is_ok());
+        }
+        assert!(phone_lookup_allowed(&limiter, &rules, "c", 1).is_err());
+        // Rate limits switched off (the end-to-end tests): nothing is refused.
+        let off = Rules::default();
+        for _ in 0..100 {
+            assert!(phone_lookup_allowed(&limiter, &off, "d", MAX_PHONE_HASHES).is_ok());
+        }
+    }
 }

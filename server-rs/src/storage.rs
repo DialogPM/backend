@@ -8,6 +8,7 @@ use async_trait_shim::BoxFuture;
 use bytes::Bytes;
 use futures_util::Stream;
 use s3::creds::Credentials;
+use s3::error::S3Error;
 use s3::{Bucket, BucketConfiguration, Region};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -66,6 +67,68 @@ async fn read_exact_all(
         return Err(StorageError::SizeMismatch);
     }
     Ok(buf)
+}
+
+/// How many times one call to the storage service is made before giving up.
+const ATTEMPTS: u32 = 3;
+/// The wait before the second attempt; each later wait is four times longer.
+const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// An HTTP status that may well be different on the next attempt. (Not 507: a service that is
+/// out of room stays so.)
+fn passing_status(code: u16) -> bool {
+    (code >= 500 && code != 507) || code == 429 || code == 408
+}
+
+/// A failure of the service or of the network on the way to it, not of the request itself.
+fn passing_error(e: &S3Error) -> bool {
+    match e {
+        S3Error::HttpFailWithBody(code, _) => passing_status(*code),
+        S3Error::HttpFail | S3Error::Reqwest(_) | S3Error::Io(_) => true,
+        _ => false,
+    }
+}
+
+/// Runs `op` again, after a short wait, while `again` says its outcome is a passing failure;
+/// the last outcome is returned as it is.
+async fn with_retry<T, E, F, Fut>(what: &str, again: impl Fn(&Result<T, E>) -> bool, mut op: F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut wait = FIRST_WAIT;
+    let mut attempt = 1;
+    loop {
+        let out = op().await;
+        if attempt >= ATTEMPTS || !again(&out) {
+            return out;
+        }
+        match &out {
+            Err(e) => tracing::warn!(error = %e, attempt, "object storage: {what} failed, trying again"),
+            Ok(_) => tracing::warn!(attempt, "object storage: {what} refused, trying again"),
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 4;
+        attempt += 1;
+    }
+}
+
+/// `with_retry` for calls whose answer is an HTTP status.
+async fn retry_status<F, Fut>(what: &str, op: F) -> Result<u16, S3Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<u16, S3Error>>,
+{
+    with_retry(
+        what,
+        |out| match out {
+            Ok(code) => passing_status(*code),
+            Err(e) => passing_error(e),
+        },
+        op,
+    )
+    .await
 }
 
 pub struct Minio {
@@ -138,10 +201,14 @@ impl Store for Minio {
             let path = format!("/{key}");
             let result = if size <= MEMORY_SPOOL_LIMIT {
                 let buf = read_exact_all(&mut r, size).await?;
-                self.bucket
-                    .put_object_with_content_type(&path, &buf, "application/octet-stream")
-                    .await
-                    .map(|resp| resp.status_code())
+                let (bucket, path, buf) = (&self.bucket, &path, &buf);
+                retry_status("put object", || async move {
+                    bucket
+                        .put_object_with_content_type(path, buf, "application/octet-stream")
+                        .await
+                        .map(|resp| resp.status_code())
+                })
+                .await
             } else {
                 // Local temp-file failures (e.g. disk full) are storage failures (503), not
                 // client read errors.
@@ -163,11 +230,17 @@ impl Store for Minio {
                 if n != size {
                     return Err(StorageError::SizeMismatch);
                 }
-                let mut f = tokio::fs::File::open(tmp.path()).await.map_err(local)?;
-                self.bucket
-                    .put_object_stream_with_content_type(&mut f, &path, "application/octet-stream")
-                    .await
-                    .map(|resp| resp.status_code())
+                drop(f);
+                // The spooled file is read again from its start on every attempt.
+                let (bucket, path, spooled) = (&self.bucket, &path, tmp.path());
+                retry_status("put object", || async move {
+                    let mut f = tokio::fs::File::open(spooled).await?;
+                    bucket
+                        .put_object_stream_with_content_type(&mut f, path, "application/octet-stream")
+                        .await
+                        .map(|resp| resp.status_code())
+                })
+                .await
             };
             match result {
                 Ok(code) if (200..300).contains(&code) => Ok(()),
@@ -186,7 +259,17 @@ impl Store for Minio {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(ByteStream, u64), StorageError>> {
         Box::pin(async move {
             let path = format!("/{key}");
-            let size = match self.bucket.head_object(&path).await {
+            let (bucket, path) = (&self.bucket, &path);
+            let head = with_retry(
+                "head object",
+                |out| match out {
+                    Ok((_, code)) => passing_status(*code),
+                    Err(e) => passing_error(e),
+                },
+                || async move { bucket.head_object(path).await },
+            )
+            .await;
+            let size = match head {
                 Ok((head, 200)) => head.content_length.unwrap_or(0).max(0) as u64,
                 Ok((_, 404)) => return Err(StorageError::NotFound),
                 Ok((_, code)) => {
@@ -200,11 +283,21 @@ impl Store for Minio {
                     return Err(StorageError::Backend(msg));
                 }
             };
-            let resp = self
-                .bucket
-                .get_object_stream(&path)
-                .await
-                .map_err(|e| StorageError::Backend(e.to_string()))?;
+            // Only opening the object is tried again: once its bytes are on their way to the
+            // client, a break is the client's to resume.
+            let resp = with_retry(
+                "get object",
+                |out: &Result<s3::request::ResponseDataStream, S3Error>| match out {
+                    Ok(resp) => passing_status(resp.status_code),
+                    Err(e) => passing_error(e),
+                },
+                || async move { bucket.get_object_stream(path).await },
+            )
+            .await
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+            if !(200..300).contains(&resp.status_code) && resp.status_code != 404 {
+                return Err(StorageError::Backend(format!("get object: HTTP {}", resp.status_code)));
+            }
             if resp.status_code == 404 {
                 return Err(StorageError::NotFound);
             }
@@ -218,12 +311,14 @@ impl Store for Minio {
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            match self.bucket.delete_object(format!("/{key}")).await {
-                Ok(r) if (200..300).contains(&r.status_code()) || r.status_code() == 404 => Ok(()),
-                Ok(r) => Err(StorageError::Backend(format!(
-                    "delete object: HTTP {}",
-                    r.status_code()
-                ))),
+            let (bucket, path) = (&self.bucket, &format!("/{key}"));
+            let out = retry_status("delete object", || async move {
+                bucket.delete_object(path).await.map(|r| r.status_code())
+            })
+            .await;
+            match out {
+                Ok(code) if (200..300).contains(&code) || code == 404 => Ok(()),
+                Ok(code) => Err(StorageError::Backend(format!("delete object: HTTP {code}"))),
                 Err(e) => Err(StorageError::Backend(e.to_string())),
             }
         })
@@ -268,6 +363,72 @@ impl Store for Memory {
             self.objects.lock().unwrap().remove(key);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn again(out: &Result<u16, String>) -> bool {
+        match out {
+            Ok(code) => passing_status(*code),
+            Err(_) => true,
+        }
+    }
+
+    #[test]
+    fn which_statuses_pass() {
+        for code in [500, 502, 503, 504, 429, 408] {
+            assert!(passing_status(code), "{code}");
+        }
+        for code in [200, 204, 400, 401, 403, 404, 409, 507] {
+            assert!(!passing_status(code), "{code}");
+        }
+        assert!(passing_error(&S3Error::HttpFailWithBody(503, String::new())));
+        assert!(passing_error(&S3Error::Io(std::io::Error::other("reset"))));
+        assert!(!passing_error(&S3Error::HttpFailWithBody(403, String::new())));
+        assert!(!passing_error(&S3Error::MaxExpiry(1)));
+    }
+
+    #[tokio::test]
+    async fn a_passing_failure_is_tried_again() {
+        let calls = AtomicU32::new(0);
+        let out = with_retry("test", again, || async {
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("connection reset".to_string()),
+                1 => Ok(503),
+                _ => Ok(200),
+            }
+        })
+        .await;
+        assert_eq!(out, Ok(200));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn it_gives_up_after_the_last_attempt() {
+        let calls = AtomicU32::new(0);
+        let out = with_retry("test", again, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<u16, String>(503)
+        })
+        .await;
+        assert_eq!(out, Ok(503));
+        assert_eq!(calls.load(Ordering::SeqCst), ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_tried_again() {
+        let calls = AtomicU32::new(0);
+        let out = with_retry("test", again, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<u16, String>(403)
+        })
+        .await;
+        assert_eq!(out, Ok(403));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 

@@ -173,6 +173,8 @@ pub async fn delete_invite(
     let res = sqlx::query!("DELETE FROM group_invites WHERE group_id = ?", &gid)
         .execute(&mut *m.tx)
         .await?;
+    // A public group is its link under a name (api/group_names.rs): no link, no name.
+    sqlx::query("DELETE FROM group_names WHERE group_id = ?").bind(&gid).execute(&mut *m.tx).await?;
     finish_mutation(&st, m, res.rows_affected() > 0).await?;
     Ok(no_content())
 }

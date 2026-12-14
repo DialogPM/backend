@@ -169,7 +169,7 @@ pub async fn set_username(State(st): State<AppState>, p: Principal, body: Body) 
         if reserved_for_another(&mut tx, v, &p.account).await? {
             return Err(conflict("this username is taken"));
         }
-        if super::bots::username_is_bot(&mut tx, v).await? {
+        if super::bots::username_is_bot(&mut tx, v).await? || super::group_names::name_is_group(&mut tx, v).await? {
             return Err(conflict("this username is taken"));
         }
         // An alias, of this account or of another one (locking read: see add_alias).
@@ -498,7 +498,7 @@ pub async fn add_alias(State(st): State<AppState>, p: Principal, body: Body) -> 
     if reserved_for_another(&mut tx, &alias, &p.account).await? {
         return Err(taken());
     }
-    if super::bots::username_is_bot(&mut tx, &alias).await? {
+    if super::bots::username_is_bot(&mut tx, &alias).await? || super::group_names::name_is_group(&mut tx, &alias).await? {
         return Err(taken());
     }
     // Someone's username, this account's included (locking read, see alias_owner).

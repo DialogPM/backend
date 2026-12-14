@@ -487,6 +487,7 @@ pub async fn get_group(
     let members = load_members(&mut *tx, &gid).await?;
     let inv = load_invite(&mut *tx, &gid).await?;
     let mut requests = count_join_requests(&mut *tx, &gid).await?;
+    let public_name = super::group_names::name_of(&mut *tx, &gid).await?;
     tx.commit().await?;
     let me =
         find_member(&members, &p.account).ok_or_else(|| forbidden("not a member of this group"))?;
@@ -501,6 +502,7 @@ pub async fn get_group(
         StatusCode::OK,
         json!({
             "invite": invite,
+            "public_name": public_name,
             "join_requests": requests,
             "group_id": g.id,
             "revision": g.revision,
