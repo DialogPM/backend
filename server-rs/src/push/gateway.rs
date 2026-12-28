@@ -204,6 +204,11 @@ pub(crate) fn request_body(token: &str, tag: &str, wake: &Wake) -> serde_json::V
     }
     match wake {
         Wake::Message => body["type"] = json!("message"),
+        // A gateway from before it ignores the field and sends the push with sound.
+        Wake::QuietMessage => {
+            body["type"] = json!("message");
+            body["quiet"] = json!(true);
+        }
         Wake::Call { call_id } => {
             body["type"] = json!("call");
             body["call_id"] = json!(call_id);
@@ -247,6 +252,7 @@ mod tests {
     #[test]
     fn request_carries_only_the_wake() {
         assert_eq!(request_body("tok", "", &Wake::Message), json!({"token": "tok", "type": "message"}));
+        assert_eq!(request_body("tok", "", &Wake::QuietMessage), json!({"token": "tok", "type": "message", "quiet": true}));
         assert_eq!(
             request_body("tok", "t1", &Wake::Call { call_id: "c-1".into() }),
             json!({"token": "tok", "tag": "t1", "type": "call", "call_id": "c-1"})

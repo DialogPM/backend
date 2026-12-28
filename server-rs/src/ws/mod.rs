@@ -2,7 +2,7 @@
 //! events and presence. Process-local (horizontal scaling would need a pub/sub bus).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +28,9 @@ pub const STATUS_GOING_AWAY: u16 = 1001;
 pub const STATUS_INTERNAL: u16 = 1011;
 
 const SEND_BUFFER: usize = 1024;
+/// Bytes of frames waiting for one socket: a frame may hold a message of hundreds of KB, so their
+/// number alone bounds little. Beyond it the buffer counts as full.
+const SEND_BUFFER_BYTES: usize = 8 << 20;
 const DRAIN_BATCH: i64 = 200;
 const MAX_SUBSCRIPTIONS: usize = 1000;
 const MAX_INBOUND_FRAME: usize = 256 << 10;
@@ -56,6 +59,13 @@ enum OutMsg {
     },
 }
 
+impl OutMsg {
+    fn len(&self) -> usize {
+        let OutMsg::Data { text, .. } = self;
+        text.len()
+    }
+}
+
 /// Handle to one device socket, shared with the hub.
 #[derive(Clone)]
 struct ConnHandle {
@@ -68,6 +78,8 @@ struct ConnHandle {
     /// only while one of its connected devices is active.
     active: Arc<AtomicBool>,
     tx: mpsc::Sender<OutMsg>,
+    /// Bytes of the frames in `tx`.
+    buffered: Arc<AtomicUsize>,
     resync: Arc<Notify>,
     closing: Arc<CloseSignal>,
 }
@@ -85,9 +97,18 @@ impl ConnHandle {
     /// Queues a frame without blocking. When the buffer is full, stored envelopes are
     /// recovered by re-reading the queue from the database; other frames are dropped.
     fn enqueue(&self, m: OutMsg) {
-        match self.tx.try_send(m) {
+        let len = m.len();
+        // A frame larger than the whole allowance still goes when nothing else waits.
+        let before = self.buffered.fetch_add(len, Ordering::SeqCst);
+        let sent = if before > 0 && before + len > SEND_BUFFER_BYTES {
+            Err(mpsc::error::TrySendError::Full(m))
+        } else {
+            self.tx.try_send(m)
+        };
+        match sent {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(m)) | Err(mpsc::error::TrySendError::Closed(m)) => {
+                self.buffered.fetch_sub(len, Ordering::SeqCst);
                 match m {
                     OutMsg::Data {
                         envelope_id: Some(_),
@@ -682,6 +703,7 @@ impl Hub {
             token_hash: Arc::new(token_hash),
             active: Arc::new(AtomicBool::new(active)),
             tx,
+            buffered: Arc::new(AtomicUsize::new(0)),
             resync: Arc::new(Notify::new()),
             closing: Arc::new(CloseSignal::default()),
         };
@@ -1068,6 +1090,7 @@ async fn writer_loop(
             _ = h.closing.notify.notified() => continue,
             m = rx.recv() => {
                 let Some(m) = m else { return };
+                h.buffered.fetch_sub(m.len(), Ordering::SeqCst);
                 match m {
                     OutMsg::Data { text, envelope_id } => {
                         if let Some(id) = envelope_id {
@@ -1128,6 +1151,37 @@ mod presence_access_tests {
             json!({"account_id": "not-a-uuid", "access_key": key}),
         ]);
         assert_eq!(parsed, vec![(A.to_string(), vec![7u8; 16])]);
+    }
+
+    #[test]
+    fn the_buffer_is_bounded_in_bytes_too() {
+        let (tx, mut rx) = mpsc::channel(SEND_BUFFER);
+        let h = ConnHandle {
+            id: 1,
+            account: A.into(),
+            device: 1,
+            token_hash: Arc::new(Vec::new()),
+            active: Arc::new(AtomicBool::new(true)),
+            tx,
+            buffered: Arc::new(AtomicUsize::new(0)),
+            resync: Arc::new(Notify::new()),
+            closing: Arc::new(CloseSignal::default()),
+        };
+        let frame = |n: usize| OutMsg::Data { text: "x".repeat(n), envelope_id: Some("e".into()) };
+        h.enqueue(frame(SEND_BUFFER_BYTES + 1));
+        // Not taken, and the queue is read again from the database once there is room.
+        h.enqueue(frame(1));
+        assert_eq!(rx.len(), 1);
+        assert!(h.resync.notified().now_or_never().is_some());
+        let m = rx.try_recv().unwrap();
+        h.buffered.fetch_sub(m.len(), Ordering::SeqCst);
+        assert_eq!(h.buffered.load(Ordering::SeqCst), 0);
+        for _ in 0..8 {
+            h.enqueue(frame(SEND_BUFFER_BYTES / 8));
+        }
+        h.enqueue(frame(1));
+        assert_eq!(rx.len(), 8);
+        assert_eq!(h.buffered.load(Ordering::SeqCst), SEND_BUFFER_BYTES);
     }
 
     #[test]

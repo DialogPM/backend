@@ -56,11 +56,17 @@ pub async fn delete_device(
     State(st): State<AppState>,
     p: Principal,
     Path(device_id): Path<String>,
+    body: Body,
 ) -> ApiResult {
     let device_id = match device_id.parse::<i64>() {
         Ok(d) if (1..=MAX_DEVICE_ID).contains(&d) => d,
         _ => return Err(bad_request("device_id must be in 1..127")),
     };
+    // Logging this device out needs no password.
+    if device_id != p.device {
+        let proof = super::fresh_auth::read_proof(body).await?;
+        super::fresh_auth::check(&st, &p.account, &proof.auth_key).await?;
+    }
     let mut tx = st.db.begin().await?;
     // Lock the account row: device set changes are serialized per account.
     let exists = sqlx::query!("SELECT id FROM accounts WHERE id = ? FOR UPDATE", &p.account)
@@ -69,29 +75,47 @@ pub async fn delete_device(
     if exists.is_none() {
         return Err(unauthorized("account not found"));
     }
+    if !unlink_tx(&mut tx, &p.account, device_id).await? {
+        return Err(not_found("unknown device"));
+    }
+    tx.commit().await?;
+    after_unlink(&st, &p.account, device_id);
+    info!(account = %p.account, device = device_id, "device unlinked");
+    Ok(no_content())
+}
+
+/// Removes one device of an account whose row the caller's transaction has locked; false when
+/// there is no such device. [`after_unlink`] must follow once the transaction is committed.
+pub(super) async fn unlink_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    account: &str,
+    device_id: i64,
+) -> Result<bool, sqlx::Error> {
     // The removed device can then find out and wipe itself, even while locked.
-    record_revocations(&mut tx, &p.account, Some(device_id)).await?;
+    record_revocations(tx, account, Some(device_id)).await?;
     // Cascades to the device's keys and queued envelopes.
-    let res = sqlx::query!("DELETE FROM devices WHERE account_id = ? AND device_id = ?", &p.account, device_id)
-        .execute(&mut *tx)
+    let res = sqlx::query!("DELETE FROM devices WHERE account_id = ? AND device_id = ?", account, device_id)
+        .execute(&mut **tx)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(not_found("unknown device"));
+        return Ok(false);
     }
     // Logins already approved but not yet collected may have been approved by the device being
     // removed: they are asked again (status 1 = approved, api/security.rs).
     sqlx::query("DELETE FROM login_requests WHERE account_id = ? AND status = 1")
-        .bind(&p.account)
-        .execute(&mut *tx)
+        .bind(account)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
-    st.prov.revoke(&p.account, Some(device_id));
+    Ok(true)
+}
+
+/// What follows the committed removal of a device: its links and socket end, and the account's
+/// other devices are told.
+pub(super) fn after_unlink(st: &AppState, account: &str, device_id: i64) {
+    st.prov.revoke(account, Some(device_id));
+    st.hub.close_device(account, device_id, "device unlinked");
     st.hub
-        .close_device(&p.account, device_id, "device unlinked");
-    st.hub
-        .send_event(&p.account, device_id, &json!({"kind": "devices_changed"}));
-    info!(account = %p.account, device = device_id, "device unlinked");
-    Ok(no_content())
+        .send_event(account, device_id, &json!({"kind": "devices_changed"}));
 }
 
 /// Largest encrypted device name (nonce + ciphertext + tag of a padded name).

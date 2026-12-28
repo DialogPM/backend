@@ -12,6 +12,7 @@
 //!
 //! The leaf and tree-head encodings are mirrored by crates/chat-core/src/keytrans.rs.
 
+use std::sync::RwLock;
 use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use sqlx::MySqlPool;
 use tokio::sync::Mutex;
 
+use crate::db::RowExt;
 
 pub type Hash = [u8; 32];
 
@@ -205,17 +207,16 @@ pub struct Entry {
     pub created_at: i64,
 }
 
-struct LogState {
-    tree: Tree,
-}
-
 pub struct KtLog {
     signing: SigningKey,
     pub public_key: [u8; 32],
-    state: Mutex<LogState>,
+    /// Never locked across a query.
+    tree: RwLock<Tree>,
+    /// Held by the one request that loads new leaves (`catch_up`).
+    loading: Mutex<()>,
 }
 
-/// A consistent view of the log (taken under the lock): head plus whatever proofs were asked.
+/// A consistent view of the log: head plus whatever proofs were asked.
 pub struct View {
     pub head: TreeHead,
     pub consistency: Option<Vec<Hash>>,
@@ -260,7 +261,7 @@ impl KtLog {
         let seed: [u8; 32] = mac.finalize().into_bytes().into();
         let signing = SigningKey::from_bytes(&seed);
         let public_key = signing.verifying_key().to_bytes();
-        KtLog { signing, public_key, state: Mutex::new(LogState { tree: Tree::default() }) }
+        KtLog { signing, public_key, tree: RwLock::new(Tree::default()), loading: Mutex::new(()) }
     }
 
     pub fn sign(&self, size: u64, root: &Hash) -> TreeHead {
@@ -269,12 +270,51 @@ impl KtLog {
         TreeHead { tree_size: size, root_hash: root.to_vec(), timestamp, signature }
     }
 
-    /// Brings the in-memory tree up to date with the database. When the last known leaf no
-    /// longer matches its row (the database was restored or tampered with), the tree is rebuilt
-    /// from scratch: whatever the database now says is what gets signed, and clients detect the
-    /// rewrite through consistency proofs and gossip.
-    async fn catch_up(&self, db: &MySqlPool, st: &mut LogState) -> Result<(), KtError> {
-        let len = st.tree.len();
+    /// Brings the in-memory tree up to date with the database. Nearly always it is, and one small
+    /// query says so; no request then waits for another. One at a time loads what is missing, and
+    /// the tree is locked only to add it, never during a query.
+    async fn catch_up(&self, db: &MySqlPool) -> Result<(), KtError> {
+        if self.is_current(db).await? {
+            return Ok(());
+        }
+        let _one = self.loading.lock().await;
+        // Whoever held the lock before may have loaded it.
+        if self.is_current(db).await? {
+            return Ok(());
+        }
+        self.load(db).await
+    }
+
+    /// Whether the last leaf of the tree is the last of the log, and still the same.
+    async fn is_current(&self, db: &MySqlPool) -> Result<bool, KtError> {
+        let (len, last) = self.tip();
+        let rows = sqlx::query("SELECT idx, account_id, identity_key, created_at FROM kt_leaves WHERE idx >= ? ORDER BY idx LIMIT 2")
+            .bind(len.saturating_sub(1) as i64)
+            .fetch_all(db)
+            .await?;
+        Ok(match (last, rows.as_slice()) {
+            (None, []) => true,
+            (Some(last), [r]) => {
+                r.i64("idx") == len as i64 - 1 && row_hash(&r.string("account_id"), &r.bytes("identity_key"), r.i64("created_at"))? == last
+            }
+            _ => false,
+        })
+    }
+
+    /// Size of the tree and its last leaf.
+    fn tip(&self) -> (u64, Option<Hash>) {
+        let tree = self.tree.read().unwrap();
+        let len = tree.len();
+        (len, len.checked_sub(1).and_then(|i| tree.leaf(i)))
+    }
+
+    /// Loads the leaves the tree lacks. When the last known leaf no longer matches its row (the
+    /// database was restored or tampered with), the tree is rebuilt from scratch: whatever the
+    /// database now says is what gets signed, and clients detect the rewrite through consistency
+    /// proofs and gossip. The new tree takes the place of the old one once it is whole.
+    async fn load(&self, db: &MySqlPool) -> Result<(), KtError> {
+        let (len, last) = self.tip();
+        let mut rebuilt: Option<Tree> = None;
         if len > 0 {
             let row = sqlx::query!(
                 "SELECT account_id AS `account_id: String`, identity_key, created_at FROM kt_leaves WHERE idx = ?",
@@ -283,58 +323,76 @@ impl KtLog {
             .fetch_optional(db)
             .await?;
             let same = match &row {
-                Some(r) => Some(row_hash(&r.account_id, &r.identity_key, r.created_at)?) == st.tree.leaf(len - 1),
+                Some(r) => Some(row_hash(&r.account_id, &r.identity_key, r.created_at)?) == last,
                 None => false,
             };
             if !same {
                 tracing::error!(size = len, "key transparency: the stored log changed under us, rebuilding");
-                st.tree = Tree::default();
+                rebuilt = Some(Tree::default());
             }
         }
         loop {
-            let from = st.tree.len() as i64;
+            // Only this function changes the tree, one call at a time (`loading`).
+            let from = rebuilt.as_ref().map_or_else(|| self.tip().0, Tree::len);
             let rows = sqlx::query!(
                 "SELECT idx, account_id AS `account_id: String`, identity_key, created_at FROM kt_leaves WHERE idx >= ? ORDER BY idx LIMIT ?",
-                from,
+                from as i64,
                 LOAD_BATCH
             )
             .fetch_all(db)
             .await?;
             let n = rows.len() as i64;
-            for r in &rows {
-                if r.idx != st.tree.len() as i64 {
-                    return Err(KtError::Corrupt(format!("gap in the log at {}", st.tree.len())));
+            let mut leaves = Vec::with_capacity(rows.len());
+            for (i, r) in rows.iter().enumerate() {
+                if r.idx != from as i64 + i as i64 {
+                    return Err(KtError::Corrupt(format!("gap in the log at {}", from + i as u64)));
                 }
-                st.tree.push(row_hash(&r.account_id, &r.identity_key, r.created_at)?);
+                leaves.push(row_hash(&r.account_id, &r.identity_key, r.created_at)?);
+            }
+            match &mut rebuilt {
+                Some(tree) => leaves.into_iter().for_each(|l| tree.push(l)),
+                None => {
+                    let mut tree = self.tree.write().unwrap();
+                    leaves.into_iter().for_each(|l| tree.push(l));
+                }
             }
             if n < LOAD_BATCH {
+                if let Some(tree) = rebuilt {
+                    *self.tree.write().unwrap() = tree;
+                }
                 return Ok(());
             }
         }
     }
 
-    fn view(&self, st: &LogState, since: u64) -> Result<View, KtError> {
-        let size = st.tree.len();
-        if since > size {
-            return Err(KtError::Range(format!("the log has only {size} entries")));
-        }
-        let consistency = (since > 0).then(|| st.tree.consistency(since, size));
-        Ok(View { head: self.sign(size, &st.tree.root(size)), consistency, inclusion: None })
+    /// The head, and the proofs asked for, of the tree as it is now. `index`: the leaf to prove.
+    fn view(&self, since: u64, index: Option<u64>) -> Result<View, KtError> {
+        let (size, root, consistency, inclusion) = {
+            let tree = self.tree.read().unwrap();
+            let size = tree.len();
+            if since > size {
+                return Err(KtError::Range(format!("the log has only {size} entries")));
+            }
+            if index.is_some_and(|i| i >= size) {
+                return Err(KtError::Corrupt("the log shrank under a request".into()));
+            }
+            let consistency = (since > 0).then(|| tree.consistency(since, size));
+            (size, tree.root(size), consistency, index.map(|i| tree.inclusion(i, size)))
+        };
+        Ok(View { head: self.sign(size, &root), consistency, inclusion })
     }
 
     /// Current signed head, with a consistency proof from `since` (0 = none) when asked.
     pub async fn head(&self, db: &MySqlPool, since: u64) -> Result<View, KtError> {
-        let mut st = self.state.lock().await;
-        self.catch_up(db, &mut st).await?;
-        self.view(&st, since)
+        self.catch_up(db).await?;
+        self.view(since, None)
     }
 
     /// The latest entry of `account_id` (an honest log has exactly one) with its inclusion
     /// proof under the current head.
     pub async fn proof(&self, db: &MySqlPool, account_id: &str, since: u64) -> Result<Option<(Entry, View)>, KtError> {
-        let mut st = self.state.lock().await;
-        self.catch_up(db, &mut st).await?;
-        let size = st.tree.len();
+        self.catch_up(db).await?;
+        let size = self.tip().0;
         let row = sqlx::query!(
             "SELECT idx, account_id AS `account_id: String`, identity_key, created_at FROM kt_leaves WHERE account_id = ? AND idx < ? ORDER BY idx DESC LIMIT 1",
             account_id,
@@ -344,19 +402,19 @@ impl KtLog {
         .await?;
         let Some(r) = row else { return Ok(None) };
         let entry = Entry { index: r.idx as u64, account_id: r.account_id, identity_key: r.identity_key, created_at: r.created_at };
-        let mut view = self.view(&st, since)?;
-        view.inclusion = Some(st.tree.inclusion(entry.index, size));
+        // The tree may have grown since: the proof is for the head it comes with.
+        let view = self.view(since, Some(entry.index))?;
         Ok(Some((entry, view)))
     }
 
     /// Consistency proof between two sizes of the log.
     pub async fn consistency(&self, db: &MySqlPool, first: u64, second: u64) -> Result<Vec<Hash>, KtError> {
-        let mut st = self.state.lock().await;
-        self.catch_up(db, &mut st).await?;
-        if first == 0 || first > second || second > st.tree.len() {
+        self.catch_up(db).await?;
+        let tree = self.tree.read().unwrap();
+        if first == 0 || first > second || second > tree.len() {
             return Err(KtError::Range("sizes must satisfy 0 < first <= second <= log size".into()));
         }
-        Ok(st.tree.consistency(first, second))
+        Ok(tree.consistency(first, second))
     }
 
     /// Entries [start, end) (for clients monitoring their own account).

@@ -8,9 +8,18 @@
 
 name: chatapp
 
+# Container logs are kept in a few small files that are overwritten, not without limit.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: ${CHATAPP_LOG_MAX_SIZE:-20m}
+    max-file: "5"
+
 services:
   mysql:
-    image: mysql:8.4
+    logging: *logging
+    # Never an older version than the one that wrote the volume: MySQL does not start then.
+    image: ${MYSQL_IMAGE:-mysql:8.4}
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
@@ -21,18 +30,26 @@ services:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
       - --max-allowed-packet=64M
+      # How much of the database MySQL keeps in memory (its own default is 128M, less than the
+      # queue of messages of a busy server, which then is read from disk again and again).
+      # Lower MYSQL_BUFFER_POOL in .env on a machine with under 4 GB of memory.
+      - --innodb-buffer-pool-size=${MYSQL_BUFFER_POOL:-1G}
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      # The password goes through the environment: an argument shows in the process list.
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -u root --silent"]
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 30s
 
   minio:
+    logging: *logging
     # minio/minio is no longer published on Docker Hub; Chainguard builds MinIO from source.
-    image: cgr.dev/chainguard/minio:latest
+    # To pin what runs now, set MINIO_IMAGE in .env (.env.example says how). Not to an older
+    # version than the one that wrote the volume.
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -51,6 +68,7 @@ services:
       start_period: 10s
 
   server:
+    logging: *logging
     build:
       context: ./server-rs
     image: chatapp-server:latest
@@ -60,23 +78,43 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+    # Every connected device holds one connection open, and Docker's usual limit of open files
+    # (1024) would refuse the ones after it: well above CHATAPP_MAX_CONNECTIONS, which is the
+    # server's own cap on connections at one time.
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
     env_file:
       - path: .env
         required: false
     environment:
       CHATAPP_LISTEN_ADDR: ":8080"
+      CHATAPP_MAX_CONNECTIONS: ${CHATAPP_MAX_CONNECTIONS:-50000}
       CHATAPP_SERVER_SECRET: ${CHATAPP_SERVER_SECRET:?set CHATAPP_SERVER_SECRET in .env}
       CHATAPP_MYSQL_DSN: ${MYSQL_USER:-chatapp}:${MYSQL_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE:-chatapp}
       # Attachments go to the MinIO of this stack, or to another S3 service (Backblaze B2,
       # ...) when CHATAPP_S3_ENDPOINT is set in .env together with CHATAPP_S3_BUCKET,
       # CHATAPP_S3_ACCESS_KEY, CHATAPP_S3_SECRET_KEY and CHATAPP_S3_REGION. The keys of the
       # other service have names of their own: CHATAPP_MINIO_* stay the MinIO root user.
+      # With the MinIO of this stack the server uses the root user too, unless a user limited to
+      # the bucket was made for it (CHATAPP_MINIO_APP_*, steps in .env.example).
       CHATAPP_MINIO_ENDPOINT: ${CHATAPP_S3_ENDPOINT:-minio:9000}
-      CHATAPP_MINIO_ACCESS_KEY: ${CHATAPP_S3_ACCESS_KEY:-${CHATAPP_MINIO_ACCESS_KEY}}
-      CHATAPP_MINIO_SECRET_KEY: ${CHATAPP_S3_SECRET_KEY:-${CHATAPP_MINIO_SECRET_KEY}}
+      CHATAPP_MINIO_ACCESS_KEY: ${CHATAPP_S3_ACCESS_KEY:-${CHATAPP_MINIO_APP_ACCESS_KEY:-${CHATAPP_MINIO_ACCESS_KEY}}}
+      CHATAPP_MINIO_SECRET_KEY: ${CHATAPP_S3_SECRET_KEY:-${CHATAPP_MINIO_APP_SECRET_KEY:-${CHATAPP_MINIO_SECRET_KEY}}}
       CHATAPP_MINIO_BUCKET: ${CHATAPP_S3_BUCKET:-${CHATAPP_MINIO_BUCKET:-chatapp-attachments}}
       CHATAPP_MINIO_REGION: ${CHATAPP_S3_REGION:-${CHATAPP_MINIO_REGION:-}}
       CHATAPP_MINIO_USE_SSL: "${CHATAPP_S3_USE_SSL:-false}"
+      # env_file above hands over all of .env. What the server never reads is emptied here:
+      # secrets of the other services, and those it gets above under another name.
+      MYSQL_ROOT_PASSWORD: ""
+      MYSQL_PASSWORD: ""
+      CHATAPP_S3_ACCESS_KEY: ""
+      CHATAPP_S3_SECRET_KEY: ""
+      CHATAPP_MINIO_APP_ACCESS_KEY: ""
+      CHATAPP_MINIO_APP_SECRET_KEY: ""
+      CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN: ""
+      CHATAPP_PUSH_GATEWAY_SMTP_URL: ""
     ports:
       - "${CHATAPP_PUBLISH:-127.0.0.1:8080}:8080"
     volumes:
@@ -97,6 +135,11 @@ services:
       - ${CHATAPP_GEOIP_DIR:-./geoip}:/run/geoip:ro
       # Optional: commit shown in the admin overview (a deploy script can write it).
       # - ./DEPLOYED_COMMIT:/app/DEPLOYED_COMMIT:ro
+    # It runs as an ordinary user (65532) and needs no privilege.
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Not read_only: without a volume for them, the map tiles (up to 1 GiB) and the large
+    # uploads on their way to the storage are kept in the container's own file system.
     healthcheck:
       test: ["CMD", "/usr/local/bin/chatserver", "-healthcheck"]
       interval: 15s
@@ -109,6 +152,7 @@ services:
   # It needs the Firebase credentials (CHATAPP_FCM_CREDENTIALS_FILE in .env, as for the server)
   # and a directory for its keys file, writable by UID 65532. See docs/PUSH-GATEWAY.md.
   push-gateway:
+    logging: *logging
     image: chatapp-server:latest
     restart: unless-stopped
     profiles: ["push-gateway"]
@@ -117,18 +161,34 @@ services:
       CHATAPP_LISTEN_ADDR: ":8080"
       CHATAPP_FCM_CREDENTIALS_FILE: ${CHATAPP_FCM_CREDENTIALS_FILE:-}
       CHATAPP_PUSH_GATEWAY_KEYS_FILE: /var/lib/push-gateway/keys.json
+      # Optional: the pages where a key is asked for and accepted (docs/PUSH-GATEWAY.md), and
+      # an e-mail to the operator for each request.
+      CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN: ${CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN:-}
+      CHATAPP_PUSH_GATEWAY_SMTP_URL: ${CHATAPP_PUSH_GATEWAY_SMTP_URL:-}
+      CHATAPP_PUSH_GATEWAY_MAIL_FROM: ${CHATAPP_PUSH_GATEWAY_MAIL_FROM:-}
+      CHATAPP_PUSH_GATEWAY_NOTIFY_TO: ${CHATAPP_PUSH_GATEWAY_NOTIFY_TO:-}
       # Optional: the calls of iPhones as VoIP pushes (the same settings as the server's).
       CHATAPP_APNS_KEY_FILE: ${CHATAPP_APNS_KEY_FILE:-}
       CHATAPP_APNS_KEY_ID: ${CHATAPP_APNS_KEY_ID:-}
       CHATAPP_APNS_TEAM_ID: ${CHATAPP_APNS_TEAM_ID:-}
       CHATAPP_APNS_TOPIC: ${CHATAPP_APNS_TOPIC:-pm.dialog.chat.voip}
       CHATAPP_APNS_SANDBOX: ${CHATAPP_APNS_SANDBOX:-false}
+      # Bundle id of the admin app, for its notifications (same APNs key).
+      CHATAPP_APNS_ADMIN_TOPIC: ${CHATAPP_APNS_ADMIN_TOPIC:-pm.dialog.admin}
       CHATAPP_LOG_LEVEL: ${CHATAPP_LOG_LEVEL:-info}
+      # The limits of its pages count per client address, which behind a proxy comes in this
+      # header (the same settings as the server's; nothing is stored).
+      CHATAPP_TRUSTED_PROXY_HEADER: ${CHATAPP_TRUSTED_PROXY_HEADER:-}
+      CHATAPP_TRUSTED_PROXIES: ${CHATAPP_TRUSTED_PROXIES:-}
     ports:
       - "${CHATAPP_PUSH_GATEWAY_PUBLISH:-127.0.0.1:8090}:8080"
     volumes:
       - ${CHATAPP_SECRETS_DIR:-./secrets}:/run/secrets/chatapp:ro
       - ${CHATAPP_PUSH_GATEWAY_DIR:-./push-gateway}:/var/lib/push-gateway
+    # It writes only its keys file, in the directory above.
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/chatserver", "-healthcheck"]
       interval: 15s
@@ -136,27 +196,107 @@ services:
       retries: 3
       start_period: 10s
 
+  # Media server for group calls beyond the peer-to-peer limit (docs/SFU.md). It only forwards
+  # end-to-end encrypted media: it never has the keys. Start it with:
+  #   docker compose --profile sfu up -d --build
+  # and set CHATAPP_SFU_URL / CHATAPP_SFU_SECRET for the server (same secret here).
+  sfu:
+    logging: *logging
+    build:
+      context: ./server-sfu
+    image: dialog-sfu:latest
+    restart: unless-stopped
+    profiles: ["sfu"]
+    # As for coturn below: the secret is checked at start, not with ${VAR:?}, so that setups
+    # without the media server keep working.
+    environment:
+      SFU_SECRET: ${CHATAPP_SFU_SECRET:-}
+      # The public IP(s) of this machine: clients send their media there.
+      SFU_PUBLIC_IPS: ${SFU_PUBLIC_IPS:-}
+      SFU_HTTP_ADDR: 0.0.0.0:8091
+      SFU_UDP_ADDR: 0.0.0.0:${SFU_UDP_PORT:-10000}
+      SFU_MAX_PER_ROOM: ${SFU_MAX_PER_ROOM:-50}
+      SFU_MAX_CLIENTS: ${SFU_MAX_CLIENTS:-500}
+      SFU_MAX_PER_ACCOUNT: ${SFU_MAX_PER_ACCOUNT:-8}
+      SFU_MAX_UNCONNECTED: ${SFU_MAX_UNCONNECTED:-64}
+      # The WebRTC library's own messages can contain addresses of participants: off.
+      RUST_LOG: ${SFU_LOG:-info,str0m=off}
+    ports:
+      # HTTP (joining) is plain HTTP: only for the TLS reverse proxy on this machine, which
+      # should also limit requests per address. Media goes straight to the UDP port.
+      - "${SFU_HTTP_PUBLISH:-127.0.0.1:8091}:8091"
+      - "${SFU_UDP_PORT:-10000}:${SFU_UDP_PORT:-10000}/udp"
+    # It keeps nothing on disk and needs no privilege.
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: ${SFU_MEM_LIMIT:-4g}
+    # Fails when the task that forwards the media has stopped (the process then exits by
+    # itself and is started again).
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/dialog-sfu", "-healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
   # TURN relay for voice calls (optional): docker compose --profile calls up -d
   # Set CHATAPP_TURN_SECRET and CHATAPP_TURN_URLS in .env (see .env.example). Uses the host
   # network because TURN needs a range of UDP ports; open 3478/udp+tcp and 49160-49400/udp.
+  # TURN over TLS (calls on networks that let only HTTPS out): put a certificate for the TURN
+  # host in ${CHATAPP_TURN_CERT_DIR:-./turn-tls} (fullchain.pem, privkey.pem), open
+  # ${CHATAPP_TURN_TLS_PORT:-5349}/tcp and set CHATAPP_TURN_TLS_PORT for the server too. Port 443
+  # works best but must be free on that address (a second IP, or a host without a web server).
+  # Without the certificate coturn runs without TLS, as before.
   coturn:
-    image: coturn/coturn:4.6
+    image: ${COTURN_IMAGE:-coturn/coturn:4.6}
     restart: unless-stopped
     profiles: ["calls"]
     network_mode: host
+    # coturn writes the addresses of the two sides of a call in its log, and the privacy policy
+    # says no address is kept: its output is not stored. To look into a problem, set
+    # CHATAPP_TURN_LOG_DRIVER=json-file in .env for that time, then remove it and delete the log.
+    logging:
+      driver: ${CHATAPP_TURN_LOG_DRIVER:-none}
+    volumes:
+      - ${CHATAPP_TURN_CERT_DIR:-./turn-tls}:/etc/coturn/tls:ro
+    environment:
+      CHATAPP_TURN_SECRET: ${CHATAPP_TURN_SECRET:-}
+      CHATAPP_TURN_DENIED_PEERS: ${CHATAPP_TURN_DENIED_PEERS:-}
+    tmpfs:
+      - /run/coturn:mode=1777,size=64k
     # The secret is checked here rather than with ${VAR:?}: compose interpolates every service,
     # so a required variable would break `docker compose up` for setups without calls.
+    # coturn reads it from a file in memory that only its user can read: as an argument it
+    # would show in the host's process list. "-n" (no configuration file) is dropped from the
+    # arguments, should an override file still have it: coturn would start without the secret.
     entrypoint:
       - sh
-      - -c
-      - '[ -n "$$0" ] || { echo "set CHATAPP_TURN_SECRET in .env" >&2; exit 1; }; exec docker-entrypoint.sh --static-auth-secret="$$0" "$$@"'
-      - ${CHATAPP_TURN_SECRET:-}
+      - -ec
+      - |
+        [ -n "$$CHATAPP_TURN_SECRET" ] || { echo "set CHATAPP_TURN_SECRET in .env" >&2; exit 1; }
+        umask 077
+        conf=/run/coturn/turnserver.conf
+        printf 'static-auth-secret=%s\n' "$$CHATAPP_TURN_SECRET" > "$$conf"
+        for peer in $$(printf '%s' "$$CHATAPP_TURN_DENIED_PEERS" | tr ',' ' '); do
+          printf 'denied-peer-ip=%s\n' "$$peer" >> "$$conf"
+        done
+        unset CHATAPP_TURN_SECRET CHATAPP_TURN_DENIED_PEERS
+        for arg do
+          shift
+          [ "$$arg" = -n ] || set -- "$$@" "$$arg"
+        done
+        exec docker-entrypoint.sh -c "$$conf" "$$@"
+      - coturn
     command:
-      - -n
       - --log-file=stdout
       - --use-auth-secret
       - --realm=${CHATAPP_TURN_REALM:-chatapp}
       - --listening-port=3478
+      - --tls-listening-port=${CHATAPP_TURN_TLS_PORT:-5349}
+      - --cert=/etc/coturn/tls/fullchain.pem
+      - --pkey=/etc/coturn/tls/privkey.pem
       - --min-port=49160
       - --max-port=49400
       - --fingerprint
@@ -170,15 +310,27 @@ services:
       - --user-quota=12
       - --total-quota=1200
       - --max-bps=375000
-      # Never relay into private / loopback networks (the relay must not reach the LAN).
+      # Calls relay over UDP only (a client may still reach the relay itself over TCP or TLS).
+      # Without TCP relaying nobody can reach the TCP services of this host, or of others,
+      # from the relay's address.
+      - --no-tcp-relay
+      # Never relay into private / loopback networks (the relay must not reach the LAN), also
+      # when written as IPv6 (IPv4-mapped, NAT64).
+      # This host's own public address is not in the list on purpose: in a call where both
+      # sides use this relay, each one's address for the other is on it, and clients also reach
+      # the media server (sfu) there. CHATAPP_TURN_DENIED_PEERS in .env adds other addresses.
       - --denied-peer-ip=0.0.0.0-0.255.255.255
       - --denied-peer-ip=10.0.0.0-10.255.255.255
       - --denied-peer-ip=100.64.0.0-100.127.255.255
       - --denied-peer-ip=127.0.0.0-127.255.255.255
       - --denied-peer-ip=169.254.0.0-169.254.255.255
       - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
       - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
       - --denied-peer-ip=::1
+      - --denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+      - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
       - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
       - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 

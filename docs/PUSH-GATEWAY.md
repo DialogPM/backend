@@ -25,7 +25,7 @@ the gateway carries exactly what the push carries:
 | Sent to the gateway | Not sent |
 |---|---|
 | the device's push token (for an iPhone call: its VoIP token) | the account, the phone number, the username |
-| "message" or "call" (with the call id) | who wrote or who calls |
+| "message" (and whether it was sent without sound) or "call" (with the call id) | who wrote or who calls |
 | the device's opaque tag | the conversation, the message, its size |
 
 The gateway also sees which server asks (its key and address) and when. It has no database:
@@ -37,8 +37,16 @@ app talks to its own server.
 
 ## For a self-hosted server
 
-Ask the gateway's operator for a key (for the official gateway: write to the address on
-<https://dialog.pm>), then set in `.env`:
+Ask the gateway's operator for a key. On the official gateway: open
+<https://push.dialog.pm/register>, name your server and write a few words about who will use
+it. The page shows a **management code**, once: keep it. The operator reads every request
+and accepts it by hand; nobody writes to you, so come back to <https://push.dialog.pm/manage>
+with the code after a day or two. Once the request is accepted you create the key there
+yourself. It is shown once, and the gateway keeps only its fingerprint, so its operator never
+has it. With the same code you replace the key later (the old one stops at once) or end the
+entry. A lost code cannot be recovered: ask again.
+
+Then set in `.env`:
 
 ```
 CHATAPP_PUSH_GATEWAY_URL=https://push.dialog.pm
@@ -75,7 +83,10 @@ binary started with `push-gateway`; it needs neither MySQL nor the object storag
 | `CHATAPP_PUSH_GATEWAY_KEYS_FILE` | required: the file that holds the servers' keys |
 | `CHATAPP_APNS_KEY_FILE`, `CHATAPP_APNS_KEY_ID`, `CHATAPP_APNS_TEAM_ID` | optional: the apps' APNs key, for the calls of iPhones as VoIP pushes |
 | `CHATAPP_APNS_TOPIC`, `CHATAPP_APNS_SANDBOX` | as for the server ([PUSH-SETUP.md](PUSH-SETUP.md)) |
+| `CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN` | optional: turns on the pages where keys are asked for (below); at least 24 characters |
+| `CHATAPP_PUSH_GATEWAY_SMTP_URL`, `CHATAPP_PUSH_GATEWAY_MAIL_FROM`, `CHATAPP_PUSH_GATEWAY_NOTIFY_TO` | optional, together: an e-mail to the operator for each request |
 | `CHATAPP_LISTEN_ADDR` | default `:8080` |
+| `CHATAPP_MAX_CONNECTIONS` | default `2000`: HTTP connections served at once (16 to 1000000) |
 | `CHATAPP_LOG_LEVEL`, `CHATAPP_LOG_FORMAT` | as for the server |
 
 With docker compose (the directory `./push-gateway` must be writable by UID 65532):
@@ -95,6 +106,8 @@ chatserver push-gateway keys list
 chatserver push-gateway keys disable <name>
 chatserver push-gateway keys enable <name>
 chatserver push-gateway keys remove <name>
+chatserver push-gateway keys approve <name>
+chatserver push-gateway keys reject <name>
 ```
 
 With docker compose: `docker compose --profile push-gateway run --rm push-gateway push-gateway keys add chris`.
@@ -102,6 +115,42 @@ With docker compose: `docker compose --profile push-gateway run --rm push-gatewa
 `add` prints the key once; the file keeps only its SHA-256. The running gateway follows the
 file: a key that is added, turned off or removed takes effect with the next request, without
 a restart. A name is 1 to 40 lowercase letters, digits, `-`, `_` and `.`.
+
+### Keys people ask for
+
+With `CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN` set (a long random text, for example from
+`openssl rand -base64 32`), the gateway also serves three pages:
+
+| Page | For | Opens with |
+|---|---|---|
+| `/register` | whoever runs a server: names it, writes a few words, gets a management code | nothing |
+| `/manage` | the same person: the state of the request, then the key, a new key, or the end of the entry | the management code |
+| `/admin` | the operator: accepts, refuses, turns a key off and on, sets its quota, removes it | the admin token |
+
+Nothing works for a request until the operator accepted it, on `/admin` or with
+`keys approve <name>`. The name of an entry comes from the server the person named
+(`chat.example.org`, then `chat.example.org-2`). Its owner creates the key after that, so
+the operator never sees it. A key that was turned off cannot be replaced by its owner, and a
+refused request loses its key.
+
+What the gateway keeps for such an entry, in the keys file: what the person wrote (the
+server, the note, the contact if they gave one), the day, the quota, and the SHA-256 of the
+management code and of the key. No address, no cookie, no account. The entry is removed by
+its owner or by the operator, and with it everything it held. Keys made on the command line
+stay as they were; they have no management code and are changed only there or on `/admin`.
+
+The pages are plain forms without scripts. A secret travels in the body of a request, never
+in an address. To keep the operator's reading light, the gateway takes at most 5 requests an
+hour from everyone together and lets at most 50 wait; after 10 wrong admin tokens in a
+minute it answers nobody on `/admin` for the rest of that minute.
+
+For an e-mail with each request, set the three mail variables: the URL of an SMTP server
+(`smtps://user:password@smtp.example.org:465`, or `smtp://...:587?tls=required`), the sender
+and your address. The e-mail holds what the person wrote and nothing else. Without them the
+requests wait on `/admin` until you look.
+
+Put the token in `.env` next to the compose file, not in the compose file. Whoever has it
+decides who may use the gateway.
 
 ### The request
 
@@ -111,8 +160,12 @@ Authorization: Bearer <key>
 Content-Type: application/json
 
 {"token": "<push token>", "tag": "<tag, optional>", "type": "message"}
+{"token": "<push token>", "tag": "<tag, optional>", "type": "message", "quiet": true}
 {"token": "<push token>", "tag": "<tag, optional>", "type": "call", "call_id": "<id>"}
 ```
+
+`quiet` (optional) asks for a push without sound: the sender chose to send the message silently. A
+gateway that does not know it sends an ordinary push.
 
 A call for an iPhone, as a VoIP push (the token is the device's VoIP token, hex; only
 `"type": "call"`). It counts against the same quota:

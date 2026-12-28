@@ -129,6 +129,17 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (29, "0029_phone_discovery_opt_in.sql", include_str!("../migrations/0029_phone_discovery_opt_in.sql")),
     (30, "0030_group_names.sql", include_str!("../migrations/0030_group_names.sql")),
     (31, "0031_device_push_ok.sql", include_str!("../migrations/0031_device_push_ok.sql")),
+    (32, "0032_recovery_box.sql", include_str!("../migrations/0032_recovery_box.sql")),
+    (33, "0033_group_last_message.sql", include_str!("../migrations/0033_group_last_message.sql")),
+    (34, "0034_call_reports.sql", include_str!("../migrations/0034_call_reports.sql")),
+    (35, "0035_report_details.sql", include_str!("../migrations/0035_report_details.sql")),
+    (36, "0036_operator_media.sql", include_str!("../migrations/0036_operator_media.sql")),
+    (37, "0037_operator_notice_seen.sql", include_str!("../migrations/0037_operator_notice_seen.sql")),
+    (38, "0038_superseded_avatars.sql", include_str!("../migrations/0038_superseded_avatars.sql")),
+    (39, "0039_fresh_auth.sql", include_str!("../migrations/0039_fresh_auth.sql")),
+    (40, "0040_admin_actions.sql", include_str!("../migrations/0040_admin_actions.sql")),
+    (41, "0041_attachment_uploads.sql", include_str!("../migrations/0041_attachment_uploads.sql")),
+    (42, "0042_admin_push.sql", include_str!("../migrations/0042_admin_push.sql")),
 ];
 
 /// Parses a go-sql-driver style DSN (`user:pass@tcp(host:port)/db?params`) so existing

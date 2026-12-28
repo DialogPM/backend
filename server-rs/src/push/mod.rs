@@ -45,18 +45,25 @@ pub enum PushError {
 pub enum Wake {
     /// Envelopes are queued: fetch them.
     Message,
+    /// The same, for a message its sender sent without sound: the push makes none.
+    QuietMessage,
     /// An incoming call offer is queued (high priority, rings on iOS through CallKit).
     Call { call_id: String },
 }
 
 impl Wake {
+    /// What announces a message (`quiet`: its sender asked for no sound).
+    pub fn message(quiet: bool) -> Wake {
+        if quiet { Wake::QuietMessage } else { Wake::Message }
+    }
+
     /// At most one push per device and kind within this interval. Calls are coalesced
     /// regardless of their id: a phone that was just made to ring (or woken, so it fetches the
     /// queue) does not need a second VoIP push for every further offer, and otherwise anyone
     /// could ring it continuously with fresh ids.
     fn interval(&self) -> Duration {
         match self {
-            Wake::Message => MESSAGE_INTERVAL,
+            Wake::Message | Wake::QuietMessage => MESSAGE_INTERVAL,
             Wake::Call { .. } => CALL_INTERVAL,
         }
     }
@@ -64,7 +71,7 @@ impl Wake {
     /// How long a socket may take to acknowledge an envelope before a push is sent anyway.
     fn ack_grace(&self) -> Duration {
         match self {
-            Wake::Message => MESSAGE_ACK_GRACE,
+            Wake::Message | Wake::QuietMessage => MESSAGE_ACK_GRACE,
             Wake::Call { .. } => CALL_ACK_GRACE,
         }
     }
@@ -94,6 +101,11 @@ const MESSAGE_ACK_GRACE: Duration = Duration::from_secs(10);
 const CALL_ACK_GRACE: Duration = Duration::from_secs(3);
 const WORKERS: usize = 4;
 const QUEUE_SIZE: usize = 4096;
+/// Calls have a queue and workers of their own: a flood of messages (or a slow provider holding
+/// their workers) neither drops the wake-up of a call nor makes it wait. Coalescing leaves one
+/// call wake-up per device and interval, so few of them fill the queue.
+const CALL_WORKERS: usize = 2;
+const CALL_QUEUE_SIZE: usize = 2048;
 const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const PRUNE_EVERY: Duration = Duration::from_secs(10);
 
@@ -109,7 +121,7 @@ type Key = (String, i64, Wake);
 fn coalesce_key(key: &Key) -> Key {
     match &key.2 {
         Wake::Call { .. } => (key.0.clone(), key.1, Wake::Call { call_id: String::new() }),
-        Wake::Message => key.clone(),
+        Wake::Message | Wake::QuietMessage => key.clone(),
     }
 }
 
@@ -118,11 +130,27 @@ struct Notifiers {
     voip: Option<Arc<dyn Notifier>>,
 }
 
+/// The two queues.
+#[derive(Clone)]
+struct Lanes {
+    calls: mpsc::Sender<Key>,
+    messages: mpsc::Sender<Key>,
+}
+
+impl Lanes {
+    fn of(&self, wake: &Wake) -> &mpsc::Sender<Key> {
+        match wake {
+            Wake::Call { .. } => &self.calls,
+            Wake::Message | Wake::QuietMessage => &self.messages,
+        }
+    }
+}
+
 pub struct Dispatcher {
     fcm_enabled: bool,
     voip_enabled: bool,
     db: MySqlPool,
-    tx: Mutex<Option<mpsc::Sender<Key>>>,
+    tx: Mutex<Option<Lanes>>,
     last: Mutex<(HashMap<Key, Instant>, Option<Instant>)>,
     /// Envelopes delivered on a socket and waiting for their acknowledgement (one per key).
     watching: Mutex<HashSet<Key>>,
@@ -150,21 +178,25 @@ impl Dispatcher {
             return Arc::new(d);
         }
         let notifiers = Arc::new(Notifiers { fcm, voip });
-        let (tx, rx) = mpsc::channel::<Key>(QUEUE_SIZE);
-        let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let mut handles = Vec::new();
-        for _ in 0..WORKERS {
-            let (rx, notifiers, db) = (rx.clone(), notifiers.clone(), db.clone());
-            handles.push(tokio::spawn(async move {
-                loop {
-                    let key = { rx.lock().await.recv().await };
-                    let Some(key) = key else { return };
-                    let _ =
-                        tokio::time::timeout(SEND_TIMEOUT, send_one(&notifiers, &db, &key)).await;
-                }
-            }));
-        }
-        d.tx = Mutex::new(Some(tx));
+        let mut lane = |size: usize, workers: usize| {
+            let (tx, rx) = mpsc::channel::<Key>(size);
+            let rx = Arc::new(tokio::sync::Mutex::new(rx));
+            for _ in 0..workers {
+                let (rx, notifiers, db) = (rx.clone(), notifiers.clone(), db.clone());
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        let key = { rx.lock().await.recv().await };
+                        let Some(key) = key else { return };
+                        let _ =
+                            tokio::time::timeout(SEND_TIMEOUT, send_one(&notifiers, &db, &key)).await;
+                    }
+                }));
+            }
+            tx
+        };
+        let lanes = Lanes { calls: lane(CALL_QUEUE_SIZE, CALL_WORKERS), messages: lane(QUEUE_SIZE, WORKERS) };
+        d.tx = Mutex::new(Some(lanes));
         d.workers = Mutex::new(handles);
         Arc::new(d)
     }
@@ -194,6 +226,15 @@ impl Dispatcher {
         {
             return false; // coalesced with the previous push
         }
+        // A quiet push adds nothing to one with sound sent moments ago. The other way round
+        // the push with sound goes: a silent message must not silence the next one.
+        if key.2 == Wake::QuietMessage
+            && map
+                .get(&(key.0.clone(), key.1, Wake::Message))
+                .is_some_and(|t| now.duration_since(*t) < MESSAGE_INTERVAL)
+        {
+            return false;
+        }
         map.insert(key, now);
         true
     }
@@ -209,7 +250,7 @@ impl Dispatcher {
         if !self.admit(&key, Instant::now()) {
             return;
         }
-        if tx.try_send(key.clone()).is_err() {
+        if tx.of(&key.2).try_send(key.clone()).is_err() {
             warn!(account, device, "push queue full, dropping push");
             // Not sent: the next event may try again.
             self.last.lock().unwrap().0.remove(&coalesce_key(&key));
@@ -247,6 +288,50 @@ impl Dispatcher {
                 Err(e) => warn!(error = %e, "push: check acknowledgement"),
             }
         });
+    }
+
+    /// A wake-up for every device with a push token, of `account` or of everyone: an operator
+    /// notice reaches by itself only the apps connected right now, and a phone that froze the
+    /// app (iOS always, Android when it is not kept alive) is not among them. Put in the queue
+    /// as it has room, so a long list neither fills it nor is dropped.
+    pub fn notify_devices(self: &Arc<Self>, account: Option<String>) {
+        if !self.fcm_enabled {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let sql = "SELECT account_id, device_id FROM devices WHERE push_provider = ? AND push_token IS NOT NULL";
+            let rows = match &account {
+                Some(a) => sqlx::query(&format!("{sql} AND account_id = ?")).bind(PROVIDER_FCM).bind(a).fetch_all(&me.db).await,
+                None => sqlx::query(sql).bind(PROVIDER_FCM).fetch_all(&me.db).await,
+            };
+            let rows = match rows {
+                Ok(r) => r,
+                Err(e) => return error!(error = %e, "push: list the devices of a notice"),
+            };
+            use crate::db::RowExt;
+            let devices: Vec<(String, i64)> = rows.iter().map(|r| (r.string("account_id"), r.i64("device_id"))).collect();
+            let queued = me.queue_all(devices).await;
+            info!(queued, everyone = account.is_none(), "push: wake-ups for a notice");
+        });
+    }
+
+    /// Queues a message wake-up for each device, waiting for room; how many were queued (the
+    /// others had one moments ago, or the dispatcher is closing).
+    async fn queue_all(&self, devices: Vec<(String, i64)>) -> usize {
+        let mut queued = 0;
+        for (account, device) in devices {
+            let Some(tx) = self.tx.lock().unwrap().clone() else { break };
+            let key = (account, device, Wake::Message);
+            if !self.admit(&key, Instant::now()) {
+                continue;
+            }
+            if tx.of(&key.2).send(key.clone()).await.is_err() {
+                break;
+            }
+            queued += 1;
+        }
+        queued
     }
 
     /// Stops accepting pushes and waits (up to `timeout`) for queued ones.
@@ -317,6 +402,7 @@ async fn send_one(n: &Notifiers, db: &MySqlPool, key: &Key) {
         match notifier.send(token, &tokens.tag, wake).await {
             Ok(()) => {
                 crate::metrics::PUSHES_SENT.add(1);
+                crate::metrics::PUSH_FAILURE_STREAK.ok();
                 debug!(account, device, provider, "push sent");
                 // Not bounded by the send timeout.
                 let (db, account) = (db.clone(), account.to_string());
@@ -333,6 +419,7 @@ async fn send_one(n: &Notifiers, db: &MySqlPool, key: &Key) {
             // A failed VoIP push still falls back to an FCM alert.
             Err(PushError::Other(e)) => {
                 crate::metrics::PUSH_FAILURES.add(1);
+                crate::metrics::PUSH_FAILURE_STREAK.failed();
                 warn!(account, device, provider, error = %e, "push failed")
             }
         }
@@ -517,6 +604,21 @@ mod tests {
         d.close(Duration::from_millis(10)).await;
     }
 
+    /// The database does not answer, so the workers are stuck and the queue of messages fills.
+    #[tokio::test]
+    async fn a_flood_of_messages_does_not_drop_calls() {
+        let d = Dispatcher::new(Some(Arc::new(Nop)), None, lazy_pool());
+        for i in 0..(QUEUE_SIZE + WORKERS + 10) {
+            d.notify(&format!("acc-{i}"), 1, Wake::Message);
+        }
+        let queued = |key: Key| d.last.lock().unwrap().0.contains_key(&coalesce_key(&key));
+        d.notify("late", 1, Wake::Message);
+        assert!(!queued(("late".into(), 1, Wake::Message)), "the queue of messages is full");
+        let call = Wake::Call { call_id: "c".into() };
+        d.notify("late", 1, call.clone());
+        assert!(queued(("late".into(), 1, call)));
+    }
+
     #[tokio::test]
     async fn coalesces_per_device_and_call() {
         let d = Dispatcher::new(Some(Arc::new(Nop)), None, lazy_pool());
@@ -535,9 +637,40 @@ mod tests {
         assert!(!d.admit(&call("c1"), t0 + Duration::from_secs(20)));
         assert!(!d.admit(&call("c2"), t0 + Duration::from_secs(1)));
         assert!(d.admit(&call("c2"), t0 + Duration::from_secs(31)));
+        // A quiet push is held back by a recent one of either kind; one with sound only by
+        // another with sound.
+        let quiet = |dev: i64| ("acc".to_string(), dev, Wake::QuietMessage);
+        let t1 = t0 + Duration::from_secs(100);
+        assert!(d.admit(&quiet(3), t1));
+        assert!(!d.admit(&quiet(3), t1 + Duration::from_secs(1)));
+        assert!(d.admit(&msg(3), t1 + Duration::from_secs(2)), "never silenced by the quiet one");
+        assert!(!d.admit(&quiet(3), t1 + Duration::from_secs(11)), "one with sound went 9 s ago");
+        assert!(d.admit(&quiet(3), t1 + Duration::from_secs(12)));
         // Another device of the account rings independently.
         assert!(d.admit(&("acc".to_string(), 2, Wake::Call { call_id: "c1".into() }), t0));
         d.close(Duration::from_millis(10)).await;
+    }
+
+    #[tokio::test]
+    async fn a_notice_wakes_more_devices_than_the_queue_holds() {
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl Notifier for Count {
+            fn send<'a>(&'a self, _: &'a str, _: &'a str, _: &'a Wake) -> BoxFuture<'a, Result<(), PushError>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+        // The workers cannot reach the database here (and give up at once), so each key is taken
+        // from the queue and let go: what counts is that none is refused for lack of room.
+        let pool = sqlx::mysql::MySqlPoolOptions::new().acquire_timeout(Duration::from_millis(1)).connect_lazy("mysql://u:p@127.0.0.1:1/none").unwrap();
+        let d = Dispatcher::new(Some(Arc::new(Count(Default::default()))), None, pool);
+        let n = QUEUE_SIZE * 2 + 5;
+        let devices: Vec<(String, i64)> = (0..n as i64).map(|i| (format!("acc{}", i / 3), i)).collect();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(60), d.queue_all(devices.clone())).await.unwrap(), n);
+        // A second notice moments later: each device already has its wake-up.
+        assert_eq!(d.queue_all(devices).await, 0);
+        d.close(Duration::from_millis(10)).await;
+        assert_eq!(d.queue_all(vec![("acc".into(), 1)]).await, 0);
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub struct Inner {
     pub limits: Rules,
     pub limiter: Limiter,
     pub prov: crate::api::provisioning::ProvisioningStore,
+    /// Passkey challenges that already added a device (api/passkeys.rs).
+    pub passkey_challenges: crate::api::passkeys::UsedChallenges,
     pub hub: Arc<Hub>,
     pub push: Arc<Dispatcher>,
     pub sealed: Issuer,
@@ -36,10 +38,16 @@ pub struct Inner {
     pub settings: crate::settings::Runtime,
     /// Admin API (None: disabled).
     pub admin: Option<crate::admin::Admin>,
+    /// Notifications of the admin app (admin/push.rs).
+    pub admin_push: crate::admin::push::Handle,
     /// Attachment uploads in progress per account.
     pub uploads: crate::api::attachments::UploadSlots,
+    /// Resumable uploads being put together (api/attachment_uploads.rs).
+    pub assembling: crate::api::attachment_uploads::Assembling,
     /// Countries of addresses, for daily totals only (geoip.rs).
     pub geoip: crate::geoip::Shared,
+    /// Network operators of addresses, for the reports of bad calls only (geoip.rs).
+    pub geoip_asn: crate::geoip::Shared<crate::geoip::Asn>,
     /// Map tiles through this server (tiles.rs); None when off.
     pub tiles: Option<Arc<crate::tiles::Tiles>>,
 }
@@ -81,11 +89,51 @@ impl Inner {
         self.geoip.country(ip)
     }
 
+    /// Country and network operator of the client, for a report of a bad call (api/calls.rs):
+    /// each None without its database. The address is found the same way as for the country
+    /// totals, looked up in memory and dropped here; it is not returned, stored or logged.
+    pub fn client_network(&self, headers: &HeaderMap, peer: SocketAddr) -> (Option<crate::geoip::Country>, Option<crate::geoip::Operator>) {
+        if !self.geoip.enabled() && !self.geoip_asn.enabled() {
+            return (None, None);
+        }
+        let ip = client_addr_from(&self.cfg.trusted_proxy_header, &self.cfg.trusted_proxies, headers, peer);
+        let country = self.geoip.country(ip).filter(|c| *c != crate::geoip::UNKNOWN);
+        (country, self.geoip_asn.operator(ip))
+    }
+
     /// Client address for rate limits and statistics, honouring the configured trusted proxy
     /// header when the connection comes from a trusted proxy (see [`client_ip_from`]).
     pub fn client_ip(&self, headers: &HeaderMap, peer: SocketAddr) -> String {
         client_ip_from(&self.cfg.trusted_proxy_header, &self.cfg.trusted_proxies, headers, peer)
     }
+}
+
+/// A server for tests that go through the router: in-memory storage, no provider of anything.
+#[cfg(test)]
+pub fn test_state(cfg: Config, db: MySqlPool, admin_push: crate::admin::push::Handle) -> AppState {
+    AppState(Arc::new(Inner {
+        store: Arc::new(crate::storage::Memory::default()),
+        sms: None,
+        limits: Rules::default(),
+        limiter: Limiter::new(),
+        prov: Default::default(),
+        passkey_challenges: Default::default(),
+        hub: Hub::new(db.clone()),
+        push: Dispatcher::new(None, None, db.clone()),
+        sealed: Issuer::new(&cfg.server_secret).unwrap(),
+        zk: Arc::new(crate::zk::ZkParams::new(&cfg.server_secret)),
+        kt: Arc::new(crate::keytrans::KtLog::new(&cfg.server_secret)),
+        settings: crate::settings::Runtime::new(crate::settings::Settings::from_config(&cfg)),
+        admin: crate::admin::Admin::new(&cfg),
+        admin_push,
+        uploads: Default::default(),
+        assembling: Default::default(),
+        geoip: crate::geoip::Shared::new(""),
+        geoip_asn: crate::geoip::Shared::new(""),
+        tiles: None,
+        cfg,
+        db,
+    }))
 }
 
 /// An address block (`10.0.0.0/8`, `2001:db8::/32`; a bare address is a block of one).

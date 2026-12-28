@@ -239,6 +239,9 @@ pub struct Rules {
     pub call_pair: Rule,
     /// Envelopes (one per recipient device) of group v2 sends, per sending account.
     pub group_send_account: Rule,
+    /// Accounts a sender has no visible relation with, named in its group v2 sends; each counts
+    /// once per window. Room for several full groups.
+    pub group_strangers_account: Rule,
     /// `POST /v2/groups/devices` lookups per account.
     pub group_devices_account: Rule,
     /// Bytes of message content stored per sender (account, or IP for sealed sends): bounds
@@ -319,6 +322,7 @@ impl Rules {
             // 2 000 envelopes per minute sustained: ~4 messages per minute to a 256-member
             // group with two devices each, with a burst of ten times that.
             group_send_account: Rule::new(20_000, min(10)),
+            group_strangers_account: Rule::new(3_000, Duration::from_secs(24 * 3600)),
             group_devices_account: Rule::new(60, min(1)),
             // 1 GiB per 10 minutes: a 256 KiB message to a 256-member group with two devices
             // each is 128 MiB of stored content, so this allows a handful of those.
@@ -526,6 +530,7 @@ mod tests {
             ("login_poll_ip", d.login_poll_ip), ("revocation_ip", d.revocation_ip),
             ("keys_pair", d.keys_pair), ("keys_target", d.keys_target), ("call_sender", d.call_sender),
             ("call_pair", d.call_pair), ("group_send_account", d.group_send_account),
+            ("group_strangers_account", d.group_strangers_account),
             ("group_devices_account", d.group_devices_account), ("send_bytes_sender", d.send_bytes_sender),
             ("group_modify", d.group_modify), ("kt_entries_ip", d.kt_entries_ip),
             ("group_create_ip", d.group_create_ip), ("provision_poll_ip", d.provision_poll_ip),

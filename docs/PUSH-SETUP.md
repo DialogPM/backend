@@ -18,6 +18,7 @@ the caller or the conversation:
 | Event | Android (FCM, data-only, high priority) | iOS |
 |---|---|---|
 | New message | `{"type":"new_message","p":"<tag>"}` | FCM → APNs alert with fixed text "New message" (loc-key `NEW_MESSAGE`) |
+| Message sent without sound | the same with `"quiet":"1"`: the app notifies without sound | the same alert without `sound` |
 | Incoming call | `{"type":"call","call_id":"…","p":"<tag>"}`, TTL 60 s | APNs **VoIP** push `{"aps":{},"type":"call","call_id":"…","p":"<tag>"}` → CallKit; without the VoIP key: FCM alert "Incoming call" |
 
 - `p` is a random tag the app picked for that account on that phone. It only tells the app which
@@ -106,6 +107,11 @@ public repository if you do not want the project id published.
    validated at startup: a missing/unreadable file, a malformed key, a Key ID or Team ID that is
    not 10 characters, or a topic not ending in `.voip` stop the server with a clear message.
 
+5. Notifications of the **admin app** (docs/ADMIN-API.md, "Notifications") use the same .p8 key with
+   the topic `pm.dialog.admin` (`CHATAPP_APNS_ADMIN_TOPIC`). The App ID `pm.dialog.admin` needs the
+   *Push Notifications* capability, and the key must not be restricted to other topics or to one
+   environment.
+
 ### (d) For the store releases later (not needed for push itself)
 
 - **Google Play Console**: the *Full-screen intent* declaration (App content → "Calling app":
@@ -117,6 +123,38 @@ public repository if you do not want the project id published.
   label: push tokens are used only for app functionality (never for tracking); declare them as
   such if you list identifiers. TestFlight and App Store builds use the production APNs
   environment (`CHATAPP_APNS_SANDBOX=false`).
+
+## Android phones without Google services
+
+No push reaches a phone without Google services (or with them disabled), so nothing can wake the
+app there. On such a phone the app does it differently, with no change on the server:
+
+- at startup it asks whether Google services are usable (`KeepAliveService.googleServices`); when
+  they are not, push counts as unavailable, no token is registered, and Settings → Notifications
+  says so;
+- the connection to the server stays open while the app is in the background
+  (`mobile/lib/state/background.dart`), and messages and calls arrive through it and are shown as
+  local notifications;
+- a foreground service (`KeepAliveService.kt`, type `specialUse`) with the silent notification
+  "Connected in the background" keeps Android from freezing or stopping the app. It runs while an
+  account is open and holds no wake lock: the server's ping every 30 s and each message wake the
+  phone as network traffic.
+
+What it does not do: once the app is swiped away from the recent apps the connection is gone with
+it and the service stops, and it does not start after a restart of the phone. Both would need the
+account opened without the user (the local data opens only with the password). The battery
+exemption the app already asks for matters here: without it Doze cuts the network of a sleeping
+phone.
+
+**Google Play Console**: a `specialUse` foreground service needs a declaration (App content →
+Foreground service permissions) with a short description and a video of the feature: "keeps the
+connection to the server on phones without Google services, where no push arrives; started only on
+such phones".
+
+To test: on an emulator, `adb root && adb shell pm disable-user --user 0 com.google.android.gms`,
+open an account, press Home, send it a message from another account → the notification arrives;
+`adb shell dumpsys activity services pm.dialog.chat` shows `KeepAliveService` in the foreground.
+Enable the package again afterwards (`pm enable`).
 
 ## How to test
 
@@ -147,6 +185,8 @@ public repository if you do not want the project id published.
   extension and the account password problem solved (the local data is password-locked).
 - After a cold start the account must be opened with its password before messages can be
   fetched or a call connected: that is the price of not trusting the OS keystore.
+- Phones without Google services hear nothing once the app is swiped away or the phone restarts
+  (see above); UnifiedPush would cover that for those who install a distributor.
 - Group calls ring through ordinary message pushes (no call push yet).
 - If audio does not start after answering on the CallKit screen, wire WebRTC's `RTCAudioSession`
   to CallKit's audio session activation (`VoipCalls.provider(_:didActivate:)`).

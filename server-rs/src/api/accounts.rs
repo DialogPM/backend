@@ -34,7 +34,7 @@ const RECOVERY_CONTEXT: &str = "chatapp-recover-v1:";
 const PHONE_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 const PHONE_CODE_MAX_ATTEMPTS: i64 = 5;
 const MAX_NUMBER_ATTEMPTS: usize = 20;
-const ED25519_SIGNATURE_LEN: usize = 64;
+pub(super) const ED25519_SIGNATURE_LEN: usize = 64;
 
 /// A login with a wrong number or password (counted for the admin security overview).
 fn failed_login() -> ApiError {
@@ -61,13 +61,61 @@ fn raw_json(s: String) -> Result<Box<RawValue>, ApiError> {
 }
 
 /// Allocates the smallest free device id for `account` (which must be locked by the caller's
-/// transaction) and inserts the device with a fresh token.
+/// transaction) and inserts the device with a fresh token. An account at its device limit is
+/// refused.
 pub async fn create_device(
     st: &AppState,
     tx: &mut Transaction<'_, MySql>,
     account: &str,
     d: &DeviceInfo,
 ) -> Result<(i64, String), ApiError> {
+    let (device_id, token, _) = create_device_or_replace(st, tx, account, d, false).await?;
+    Ok((device_id, token))
+}
+
+/// Like [`create_device`], for a login whose password (and second factor) was checked: whoever
+/// signs in with the password has no device at hand to unlink another from, so at the device
+/// limit the device idle the longest gives up its place, if it is idle enough
+/// ([`idle_device`]). Returns the replaced device too: once the transaction is committed, the
+/// caller passes it to [`login_replaced`].
+pub(super) async fn create_login_device(
+    st: &AppState,
+    tx: &mut Transaction<'_, MySql>,
+    account: &str,
+    d: &DeviceInfo,
+) -> Result<(i64, String, Option<i64>), ApiError> {
+    create_device_or_replace(st, tx, account, d, true).await
+}
+
+/// After the commit of a login that took the place of `replaced` (if any).
+pub(super) fn login_replaced(st: &AppState, account: &str, device_id: i64, replaced: Option<i64>) {
+    let Some(old) = replaced else { return };
+    super::devices::after_unlink(st, account, old);
+    info!(account = %account, device = old, new_device = device_id, "idle device unlinked to make room for a login");
+}
+
+/// The device a login may replace: the one idle the longest among those without an open
+/// connection, if it was not used for `hours` (0 = never). `devices`: (id, last activity).
+fn idle_device(devices: &[(i64, i64)], connected: &[i64], now: i64, hours: i64) -> Option<i64> {
+    if hours <= 0 {
+        return None;
+    }
+    // The last activity is noted at most once per interval: it may be that much later.
+    let idle_ms = hours * 3_600_000 + crate::auth::LAST_SEEN_UPDATE_INTERVAL;
+    devices
+        .iter()
+        .filter(|(id, seen)| !connected.contains(id) && now - seen >= idle_ms)
+        .min_by_key(|(id, seen)| (*seen, *id))
+        .map(|(id, _)| *id)
+}
+
+async fn create_device_or_replace(
+    st: &AppState,
+    tx: &mut Transaction<'_, MySql>,
+    account: &str,
+    d: &DeviceInfo,
+    replace_idle: bool,
+) -> Result<(i64, String, Option<i64>), ApiError> {
     // Banned accounts (admin CLI `reports ban-account`) cannot log in or link devices.
     let banned = sqlx::query!("SELECT id FROM accounts WHERE id = ? AND banned_at IS NOT NULL", account)
         .fetch_optional(&mut **tx)
@@ -79,13 +127,40 @@ pub async fn create_device(
         .fetch_all(&mut **tx)
         .await?;
     let used: BTreeSet<i64> = rows.iter().map(|r| r.device_id).collect();
-    if used.len() as i64 >= st.settings.get().max_devices {
-        return Err(too_many_devices());
+    let settings = st.settings.get();
+    let mut replaced = None;
+    if used.len() as i64 >= settings.max_devices {
+        if !replace_idle {
+            return Err(too_many_devices());
+        }
+        // (Locking, like the read above: the current values, not those of the snapshot.)
+        let devices: Vec<(i64, i64)> = sqlx::query(
+            "SELECT device_id, GREATEST(last_seen_at, created_at) AS active_at FROM devices WHERE account_id = ? FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(|r| (r.i64("device_id"), r.i64("active_at")))
+        .collect();
+        let old = idle_device(
+            &devices,
+            &st.hub.connected_devices(account),
+            crate::now_millis(),
+            settings.login_replaces_idle_device_hours,
+        )
+        .ok_or_else(too_many_devices)?;
+        super::devices::unlink_tx(tx, account, old).await?;
+        replaced = Some(old);
     }
+    // `used` still has the replaced device: its id is not given to the new one (unless no other
+    // is left), so that nobody takes one for the other.
     let device_id = (1..=MAX_DEVICE_ID)
         .find(|id| !used.contains(id))
+        .or(replaced)
         .ok_or_else(too_many_devices)?;
-    insert_device(tx, account, device_id, d).await
+    let (device_id, token) = insert_device(tx, account, device_id, d).await?;
+    Ok((device_id, token, replaced))
 }
 
 /// The first device of an account created in this same transaction: nothing to look up (the
@@ -394,8 +469,9 @@ pub async fn login(
         info!(account = %acct.id, "login waiting for approval");
         return Ok(reply(StatusCode::ACCEPTED, pending));
     }
-    let (device_id, token) = create_device(&st, &mut tx, &acct.id, device).await?;
+    let (device_id, token, replaced) = create_login_device(&st, &mut tx, &acct.id, device).await?;
     tx.commit().await?;
+    login_replaced(&st, &acct.id, device_id, replaced);
     st.hub
         .send_event(&acct.id, device_id, &json!({"kind": "devices_changed"}));
     Ok(reply(
@@ -482,6 +558,39 @@ struct RecoverRequest {
     wrapped_account_key: Vec<u8>,
     #[serde(default)]
     device: Option<DeviceInfo>,
+    /// The recovery key of the new recovery phrase the client made, and the copy of the
+    /// account secret that phrase opens (both or neither; apps before the audit of
+    /// 17 December 2026 send neither and the phrase stays as it was).
+    #[serde(default, with = "b64")]
+    new_recovery_public_key: Vec<u8>,
+    #[serde(default, with = "b64")]
+    recovery_box: Vec<u8>,
+}
+
+/// Largest copy of the account secret kept for the recovery phrase (accounts.recovery_box).
+const MAX_RECOVERY_BOX_LEN: usize = 256;
+
+impl RecoverRequest {
+    /// The new recovery key and copy, if the client replaces the recovery phrase.
+    fn new_phrase(&self) -> Result<Option<(&[u8], &[u8])>, ApiError> {
+        if self.new_recovery_public_key.is_empty() && self.recovery_box.is_empty() {
+            return Ok(None);
+        }
+        require_len("new_recovery_public_key", &self.new_recovery_public_key, RECOVERY_PUB_KEY_LEN)?;
+        require_range("recovery_box", &self.recovery_box, 1, MAX_RECOVERY_BOX_LEN)?;
+        Ok(Some((&self.new_recovery_public_key, &self.recovery_box)))
+    }
+}
+
+/// The recovery phrase of an account recovered before opens a copy of the account secret
+/// (recovery_box), not the secret itself. An app that does not know this would store what
+/// the phrase derives as the account secret and break the account: it must be updated.
+fn phrase_needs_newer_app() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "update_required",
+        "this account's recovery phrase needs a newer version of the app",
+    )
 }
 
 /// The transactional part of recovery (retried on deadlock; the challenge stays consumed).
@@ -494,6 +603,21 @@ async fn recover_tx(st: &AppState, account: &str, req: &RecoverRequest, kdf: &st
         return Err(unauthorized("recovery failed"));
     }
     sqlx::query!("UPDATE accounts SET auth_key_hash = ?, kdf = ?, wrapped_account_key = ?, totp_secret = NULL, totp_pending = NULL WHERE id = ?", hash_auth_key(&req.auth_key), kdf, &req.wrapped_account_key, account)
+        .execute(&mut *tx)
+        .await?;
+    // Whoever recovers may be evicting someone who holds the account secret (from a stolen
+    // device, or through a passkey). The old phrase stops working once the client gives a new
+    // one, and every passkey goes: each holds a copy of the secret its holder can open.
+    if let Some((public_key, recovery_box)) = req.new_phrase()? {
+        sqlx::query("UPDATE accounts SET recovery_public_key = ?, recovery_box = ? WHERE id = ?")
+            .bind(public_key)
+            .bind(recovery_box)
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM account_passkeys WHERE account_id = ?")
+        .bind(account)
         .execute(&mut *tx)
         .await?;
     let old_devices: Vec<i64> =
@@ -548,6 +672,7 @@ pub async fn recover(
         MAX_WRAPPED_KEY_LEN,
     )?;
     let device = DeviceInfo::validate(req.device.as_ref())?;
+    let new_phrase = req.new_phrase()?.is_some();
     let failed = || unauthorized("recovery failed");
     let Some(acct) = load_account_by_number(&st, &req.number).await? else {
         return restore_deleted(&st, &req, &kdf, device).await;
@@ -564,6 +689,9 @@ pub async fn recover(
     msg.extend_from_slice(&req.challenge);
     if !ed25519::verify(&acct.recovery_public_key, &msg, &req.signature) {
         return Err(failed());
+    }
+    if !new_phrase && recovery_box_of(&st, &acct.id).await?.is_some() {
+        return Err(phrase_needs_newer_app());
     }
 
     let (device_id, token, old_devices) = crate::db::retry_tx(|| recover_tx(&st, &acct.id, &req, &kdf, device)).await?;
@@ -585,16 +713,96 @@ pub async fn recover(
     ))
 }
 
+async fn recovery_box_of(st: &AppState, account: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    Ok(sqlx::query("SELECT recovery_box FROM accounts WHERE id = ?")
+        .bind(account)
+        .fetch_optional(&st.db)
+        .await?
+        .and_then(|r| r.opt_bytes("recovery_box")))
+}
+
+#[derive(Deserialize)]
+struct RecoverBoxRequest {
+    #[serde(default)]
+    number: String,
+    #[serde(default, with = "b64")]
+    challenge: Vec<u8>,
+    #[serde(default, with = "b64")]
+    signature: Vec<u8>,
+}
+
+/// POST /v1/auth/recover/box: for a client that signed a recovery challenge with the key of
+/// the recovery phrase, the copy of the account secret that phrase opens (null when the
+/// phrase still derives the secret itself). The challenge is not consumed: the client signs
+/// it again for POST /v1/auth/recover. Unknown numbers and wrong signatures look the same.
+pub async fn recover_box(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult {
+    st.rate_limit(
+        &format!("recover:ip:{}", st.client_ip(&headers, peer)),
+        st.limits.recover_ip,
+    )?;
+    let req: RecoverBoxRequest = parse_json(body, MAX_JSON_BODY).await?;
+    if !ids::valid_number(&req.number) {
+        return Err(bad_request("number must be 16 digits"));
+    }
+    require_len("challenge", &req.challenge, 32)?;
+    require_len("signature", &req.signature, ED25519_SIGNATURE_LEN)?;
+    let failed = || unauthorized("recovery failed");
+    let now = crate::now_millis();
+    let (public_key, recovery_box) = if let Some(acct) = load_account_by_number(&st, &req.number).await? {
+        let live = sqlx::query("SELECT 1 AS ok FROM recovery_challenges WHERE challenge = ? AND account_id = ? AND expires_at >= ?")
+            .bind(&req.challenge)
+            .bind(&acct.id)
+            .bind(now)
+            .fetch_optional(&st.db)
+            .await?;
+        if live.is_none() {
+            return Err(failed());
+        }
+        let recovery_box = recovery_box_of(&st, &acct.id).await?;
+        (acct.recovery_public_key, recovery_box)
+    } else {
+        let live = sqlx::query("SELECT 1 AS ok FROM account_restore_challenges WHERE challenge = ? AND number = ? AND expires_at >= ?")
+            .bind(&req.challenge)
+            .bind(&req.number)
+            .bind(now)
+            .fetch_optional(&st.db)
+            .await?;
+        let old = match live {
+            Some(_) => restorable(&st, &req.number).await?,
+            None => None,
+        };
+        let Some(old) = old else {
+            return Err(failed());
+        };
+        (old.recovery_public_key, old.recovery_box)
+    };
+    let mut msg = RECOVERY_CONTEXT.as_bytes().to_vec();
+    msg.extend_from_slice(&req.challenge);
+    if !ed25519::verify(&public_key, &msg, &req.signature) {
+        return Err(failed());
+    }
+    Ok(reply(
+        StatusCode::OK,
+        json!({"recovery_box": recovery_box.map(|b| b64::encode(&b))}),
+    ))
+}
+
 /// What is kept of an account deleted for inactivity (account_numbers), to restore it.
 struct Restorable {
     account_id: String,
     recovery_public_key: Vec<u8>,
     identity_key: Vec<u8>,
+    recovery_box: Option<Vec<u8>>,
 }
 
 async fn restorable(st: &AppState, number: &str) -> Result<Option<Restorable>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT account_id, recovery_public_key, identity_key FROM account_numbers
+        "SELECT account_id, recovery_public_key, identity_key, recovery_box FROM account_numbers
          WHERE number = ? AND deleted_at IS NOT NULL AND recovery_public_key IS NOT NULL AND identity_key IS NOT NULL",
     )
     .bind(number)
@@ -604,6 +812,7 @@ async fn restorable(st: &AppState, number: &str) -> Result<Option<Restorable>, s
         account_id: r.string("account_id"),
         recovery_public_key: r.bytes("recovery_public_key"),
         identity_key: r.bytes("identity_key"),
+        recovery_box: r.opt_bytes("recovery_box"),
     }))
 }
 
@@ -630,6 +839,12 @@ async fn restore_deleted(st: &AppState, req: &RecoverRequest, kdf: &str, device:
     if !ed25519::verify(&old.recovery_public_key, &msg, &req.signature) {
         return Err(failed());
     }
+    // As in recover_tx: a new phrase replaces the old one.
+    let (recovery_public_key, recovery_box) = match req.new_phrase()? {
+        Some((public_key, recovery_box)) => (public_key.to_vec(), Some(recovery_box.to_vec())),
+        None if old.recovery_box.is_some() => return Err(phrase_needs_newer_app()),
+        None => (old.recovery_public_key.clone(), None),
+    };
 
     let mut tx = st.db.begin().await?;
     // Under the lock of the number: two restores at once create one account.
@@ -643,8 +858,8 @@ async fn restore_deleted(st: &AppState, req: &RecoverRequest, kdf: &str, device:
     let now = crate::now_millis();
     sqlx::query(
         "INSERT INTO accounts
-         (id, number, auth_key_hash, kdf, wrapped_account_key, identity_key, recovery_public_key, created_at, last_active_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, number, auth_key_hash, kdf, wrapped_account_key, identity_key, recovery_public_key, recovery_box, created_at, last_active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&old.account_id)
     .bind(&req.number)
@@ -652,12 +867,13 @@ async fn restore_deleted(st: &AppState, req: &RecoverRequest, kdf: &str, device:
     .bind(kdf)
     .bind(&req.wrapped_account_key)
     .bind(&old.identity_key)
-    .bind(&old.recovery_public_key)
+    .bind(&recovery_public_key)
+    .bind(&recovery_box)
     .bind(now)
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE account_numbers SET deleted_at = NULL, recovery_public_key = NULL, identity_key = NULL WHERE number = ?")
+    sqlx::query("UPDATE account_numbers SET deleted_at = NULL, recovery_public_key = NULL, identity_key = NULL, recovery_box = NULL WHERE number = ?")
         .bind(&req.number)
         .execute(&mut *tx)
         .await?;
@@ -685,6 +901,8 @@ struct AccountView {
     account_id: String,
     created_at: i64,
     discoverable_by_phone: bool,
+    /// The account asks for the password before security changes (api/fresh_auth.rs).
+    fresh_auth: bool,
     /// Days without any connection after which the account is deleted; 0 = never.
     inactive_delete_days: i64,
     kdf: Box<RawValue>,
@@ -693,6 +911,9 @@ struct AccountView {
     phone: Option<String>,
     phone_verified: bool,
     privacy: serde_json::Value,
+    /// The copy of the account secret the recovery phrase opens (null: the phrase derives the
+    /// secret). Tells a device whether the phrase needs the seed passphrase.
+    recovery_box: Option<String>,
     totp_enabled: bool,
     username: Option<String>,
     #[serde(with = "b64")]
@@ -726,6 +947,7 @@ pub async fn get_account(State(st): State<AppState>, p: Principal) -> ApiResult 
             account_id: p.account.clone(),
             created_at: row.created_at,
             discoverable_by_phone: row.discoverable_by_phone,
+            fresh_auth: super::fresh_auth::is_on(&st, &p.account).await?,
             inactive_delete_days,
             // Lets a logged-in device notice a password change made on another device. The
             // wrapped key is useless without the password (and the device already has the key).
@@ -735,6 +957,7 @@ pub async fn get_account(State(st): State<AppState>, p: Principal) -> ApiResult 
             phone_verified: phone.is_some(),
             phone,
             privacy: json!({"last_seen": row.privacy_last_seen}),
+            recovery_box: recovery_box_of(&st, &p.account).await?.map(|b| b64::encode(&b)),
             totp_enabled,
             username: row.username,
             wrapped_account_key: row.wrapped_account_key,
@@ -789,10 +1012,15 @@ struct ChangePasswordRequest {
     kdf: Option<Box<RawValue>>,
     #[serde(default, with = "b64")]
     new_auth_key: Vec<u8>,
+    /// Two-step code (api/fresh_auth.rs `check_code`); released apps send none.
+    #[serde(default)]
+    totp_code: String,
     #[serde(default, with = "b64")]
     wrapped_account_key: Vec<u8>,
 }
 
+/// PUT /v1/account/password. The other devices stay: a token is a device here, and revoking it
+/// unlinks the device, which then wipes itself.
 pub async fn change_password(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
     let req: ChangePasswordRequest = parse_json(body, MAX_JSON_BODY).await?;
     let kdf = parse_kdf(req.kdf.as_deref())?;
@@ -806,6 +1034,7 @@ pub async fn change_password(State(st): State<AppState>, p: Principal, body: Bod
     require_len("auth_key", &req.auth_key, AUTH_KEY_LEN)?;
     let mut tx = st.db.begin().await?;
     verify_auth_key(&st, &mut *tx, &p.account, &req.auth_key, true).await?;
+    super::fresh_auth::check_code(&st, &mut tx, &p.account, &req.totp_code).await?;
     sqlx::query!(
         "UPDATE accounts SET auth_key_hash = ?, kdf = ?, wrapped_account_key = ? WHERE id = ?",
         hash_auth_key(&req.new_auth_key),
@@ -893,6 +1122,7 @@ pub async fn delete_account(State(st): State<AppState>, p: Principal, body: Body
     })
     .await
     .map_err(|e| internal_from("delete account task", e))??;
+    crate::metrics::bump(crate::metrics::ACCOUNTS_DELETED_SELF, 1);
     Ok(no_content())
 }
 
@@ -902,12 +1132,14 @@ pub(crate) enum Deletion<'a> {
     Requested { auth_key: &'a [u8] },
     /// The maintenance job (jobs.rs): the account must still be due at `now`.
     Inactive { now: i64 },
+    /// The operator, from the admin API: nothing is checked but that the account exists.
+    Admin,
 }
 
 /// Removes the account and everything it owns. The account number stays in account_numbers
 /// (tombstone) so it is never reused; of an account deleted for inactivity the tombstone also
 /// keeps the public keys its recovery phrase can restore it with. Ok(false): an inactive account that is no longer due
-/// (it came back, changed its period or is gone already); nothing was deleted.
+/// (it came back, changed its period or is gone already) or an account the admin named that does not exist; nothing was deleted.
 pub(crate) async fn delete_account_data(
     st: &AppState,
     account: &str,
@@ -934,6 +1166,16 @@ pub(crate) async fn delete_account_data(
                 return Ok(false);
             }
             "inactive"
+        }
+        Deletion::Admin => {
+            let row = sqlx::query("SELECT id FROM accounts WHERE id = ? FOR UPDATE")
+                .bind(account)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if row.is_none() {
+                return Ok(false);
+            }
+            "admin"
         }
     };
     let attachments = query_strings(
@@ -967,7 +1209,8 @@ pub(crate) async fn delete_account_data(
         // What the recovery phrase is checked against to restore the account (`restore_deleted`).
         sqlx::query(
             "UPDATE account_numbers n JOIN accounts a ON a.id = n.account_id
-             SET n.recovery_public_key = a.recovery_public_key, n.identity_key = a.identity_key
+             SET n.recovery_public_key = a.recovery_public_key, n.identity_key = a.identity_key,
+                 n.recovery_box = a.recovery_box
              WHERE a.id = ?",
         )
         .bind(account)
@@ -996,6 +1239,10 @@ pub(crate) async fn delete_account_data(
         if let Err(e) = st.store.delete(id).await {
             warn!(attachment = %id, error = %e, "delete attachment object failed");
         }
+    }
+    // The pieces of its unfinished uploads have no attachment any more.
+    if let Err(e) = super::attachment_uploads::sweep_pieces(st, crate::now_millis(), 1000).await {
+        warn!(error = %e, "remove pieces of attachments failed");
     }
     info!(
         account,
@@ -1055,6 +1302,7 @@ pub async fn set_phone(
         )
         .await
     {
+        crate::metrics::SMS_FAILURE_STREAK.failed();
         error!(error = %e, "sms send failed");
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -1062,6 +1310,7 @@ pub async fn set_phone(
             "could not send verification code",
         ));
     }
+    crate::metrics::SMS_FAILURE_STREAK.ok();
     Ok(reply(StatusCode::OK, json!({"sent": true})))
 }
 
@@ -1166,7 +1415,7 @@ pub async fn set_discoverable(State(st): State<AppState>, p: Principal, body: Bo
 
 /// Ed25519 verification of recovery signatures (ed25519-dalek, cofactorless like Go's
 /// crypto/ed25519.Verify; non-canonical S is rejected).
-mod ed25519 {
+pub(super) mod ed25519 {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
     pub fn verify(public_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -1202,6 +1451,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_device_a_login_replaces() {
+        let hour = 3_600_000;
+        let now = 1_000 * hour;
+        let ago = |h: i64| now - h * hour;
+        let devices = [(1, ago(30)), (2, ago(72)), (3, ago(48)), (4, ago(1))];
+        assert_eq!(idle_device(&devices, &[], now, 24), Some(2), "the one idle the longest");
+        assert_eq!(idle_device(&devices, &[2], now, 24), Some(3), "not one that is connected");
+        assert_eq!(idle_device(&devices, &[1, 2, 3], now, 24), None, "nor one used lately");
+        assert_eq!(idle_device(&devices, &[], now, 73), None);
+        assert_eq!(idle_device(&devices, &[], now, 0), None, "0: never");
+        // Its last activity may be a minute later than what is noted.
+        let edge = now - 24 * hour;
+        assert_eq!(idle_device(&[(1, edge)], &[], now, 24), None);
+        assert_eq!(idle_device(&[(1, edge - crate::auth::LAST_SEEN_UPDATE_INTERVAL)], &[], now, 24), Some(1));
+        assert_eq!(idle_device(&[(5, ago(50)), (4, ago(50))], &[], now, 24), Some(4), "a tie: the smaller id");
+        assert_eq!(idle_device(&[], &[], now, 24), None);
+    }
+
+    #[test]
     fn inactive_deletion_date() {
         assert!(INACTIVE_DELETE_CHOICES.contains(&DEFAULT_INACTIVE_DELETE_DAYS));
         // Never.
@@ -1209,5 +1477,29 @@ mod tests {
         assert_eq!(inactive_delete_at(30, 1_000, 500), Some(1_000 + 30 * DAY_MS));
         // An account that never recorded activity counts from its creation.
         assert_eq!(inactive_delete_at(365, 0, 500), Some(500 + 365 * DAY_MS));
+    }
+
+    fn recover_request(extra: serde_json::Value) -> RecoverRequest {
+        let mut body = json!({"number": "1234567890123456"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn a_new_recovery_phrase_comes_whole_or_not_at_all() {
+        let key = b64::encode(&[1u8; 32]);
+        let rbox = b64::encode(&[2u8; 72]);
+        // Apps before the audit of 17 December 2026: the phrase stays.
+        assert!(recover_request(json!({})).new_phrase().unwrap().is_none());
+        let both = recover_request(json!({"new_recovery_public_key": key, "recovery_box": rbox}));
+        let (k, b) = both.new_phrase().unwrap().unwrap();
+        assert_eq!((k, b), (&[1u8; 32][..], &[2u8; 72][..]));
+        // Half of it, or something of the wrong size, is refused (never a silent keep).
+        assert!(recover_request(json!({"new_recovery_public_key": key})).new_phrase().is_err());
+        assert!(recover_request(json!({"recovery_box": rbox})).new_phrase().is_err());
+        let short = b64::encode(&[1u8; 31]);
+        assert!(recover_request(json!({"new_recovery_public_key": short, "recovery_box": rbox})).new_phrase().is_err());
+        let huge = b64::encode(&vec![2u8; MAX_RECOVERY_BOX_LEN + 1]);
+        assert!(recover_request(json!({"new_recovery_public_key": key, "recovery_box": huge})).new_phrase().is_err());
     }
 }

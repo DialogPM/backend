@@ -56,14 +56,33 @@ impl SmsSender for TwilioSender {
                 .form(&[("To", phone), ("From", self.from.as_str()), ("Body", text)])
                 .send()
                 .await
-                .map_err(|e| format!("twilio request: {e}"))?;
+                .map_err(|e| format!("twilio request: {}", e.without_url()))?;
             if !resp.status().is_success() {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                let body: String = body.chars().take(512).collect();
-                return Err(format!("twilio: status {status}: {}", body.trim()));
+                // Not the provider's own text, which may repeat the phone number: this is logged.
+                return Err(format!("twilio: status {}", resp.status().as_u16()));
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn an_error_does_not_repeat_the_phone_number() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut [0u8; 4096]).await;
+            let body = r#"{"message":"The number +40722000000 is not valid"}"#;
+            let _ = s.write_all(format!("HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        });
+        let mut t = TwilioSender::new("AC1".into(), "token".into(), "+15550000000".into());
+        t.base_url = format!("http://{addr}");
+        assert_eq!(t.send("+40722000000", "code").await.unwrap_err(), "twilio: status 400");
     }
 }

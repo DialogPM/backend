@@ -19,7 +19,7 @@ pub struct Principal {
     pub token_hash: Vec<u8>,
 }
 
-const LAST_SEEN_UPDATE_INTERVAL: i64 = 60_000; // ms
+pub const LAST_SEEN_UPDATE_INTERVAL: i64 = 60_000; // ms
 
 /// Token from the Authorization header, or from `?token=` when `allow_query` (WebSocket).
 fn bearer_token(parts: &Parts, allow_query: bool) -> String {

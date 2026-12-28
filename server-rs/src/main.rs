@@ -193,7 +193,7 @@ async fn run() -> Result<(), String> {
         .load(&pool)
         .await
         .map_err(|e| format!("load admin settings: {e}"))?;
-    let admin = admin::Admin::new(&cfg.admin_public_keys);
+    let admin = admin::Admin::new(&cfg);
     match &admin {
         Some(_) => info!(keys = cfg.admin_public_keys.len(), "admin API enabled"),
         None => info!("admin API disabled (CHATAPP_ADMIN_PUBLIC_KEYS not set)"),
@@ -239,6 +239,7 @@ async fn run() -> Result<(), String> {
         );
         Some(Arc::new(fcm))
     };
+    let mut admin_sender = None;
     let voip: Option<Arc<dyn push::Notifier>> = if cfg.apns_key_file.is_empty() {
         if gateway_voip.is_some() {
             info!(provider = "gateway", "VoIP call pushes enabled (if the gateway sends them)");
@@ -262,11 +263,19 @@ async fn run() -> Result<(), String> {
             sandbox = cfg.apns_sandbox,
             "VoIP call pushes enabled"
         );
+        // The admin app's own notifications: the same key, its own topic, both environments.
+        if admin.is_some() {
+            let client = |sandbox| push::apns::Apns::new(&key, &cfg.apns_key_id, &cfg.apns_team_id, &cfg.apns_admin_topic, sandbox);
+            admin_sender = Some(admin::push::Sender { production: client(false)?, sandbox: client(true)? });
+            info!(topic = %cfg.apns_admin_topic, "admin app notifications enabled");
+        }
         Some(Arc::new(apns))
     };
 
     // Country totals of the admin statistics: only with a local database, never a service.
     let geoip = geoip::Shared::new(&cfg.geoip_db);
+    // Network operators, for the reports of bad calls: also only a local file.
+    let geoip_asn = geoip::Shared::new(&cfg.geoip_asn_db);
 
     let limits = if cfg.disable_rate_limits {
         warn!("rate limits are DISABLED (CHATAPP_DISABLE_RATE_LIMITS=true); never do this in production");
@@ -289,9 +298,11 @@ async fn run() -> Result<(), String> {
     };
 
     let sealed =
-        sealed::Issuer::new(&cfg.server_secret).map_err(|e| format!("sealed sender keys: {e}"))?;
+        sealed::Issuer::new(cfg.pinned_secret(&cfg.sealed_sender_secret)).map_err(|e| format!("sealed sender keys: {e}"))?;
     let hub = ws::Hub::new(pool.clone());
     let push = push::Dispatcher::new(fcm, voip, pool.clone());
+    let admin_keys = cfg.admin_public_keys.iter().map(admin::auth::fingerprint).collect();
+    let (admin_push, admin_push_worker) = admin::push::new(pool.clone(), admin_sender, admin_keys);
     let st = AppState(Arc::new(Inner {
         cfg: cfg.clone(),
         db: pool,
@@ -300,15 +311,19 @@ async fn run() -> Result<(), String> {
         limits,
         limiter: ratelimit::Limiter::new(),
         prov: api::provisioning::ProvisioningStore::default(),
+        passkey_challenges: Default::default(),
         hub: hub.clone(),
         push: push.clone(),
         sealed,
-        zk: Arc::new(zk::ZkParams::new(&cfg.server_secret)),
-        kt: Arc::new(keytrans::KtLog::new(&cfg.server_secret)),
+        zk: Arc::new(zk::ZkParams::new(cfg.pinned_secret(&cfg.zkgroup_secret))),
+        kt: Arc::new(keytrans::KtLog::new(cfg.pinned_secret(&cfg.kt_secret))),
         settings: runtime_settings,
         admin,
+        admin_push,
         uploads: Default::default(),
+        assembling: Default::default(),
         geoip,
+        geoip_asn,
         tiles,
     }));
 
@@ -320,8 +335,13 @@ async fn run() -> Result<(), String> {
     let kt_sequencer = tokio::spawn(keytrans::run_sequencer(st.db.clone()));
     // Daily statistics (admin API) are counted in memory and written once a minute.
     let stats_flusher = tokio::spawn(metrics::run_flusher(st.db.clone(), Duration::from_secs(60)));
-    // The country database is replaced once a month (scripts/geoip-update.sh).
+    // What the admin overview shows as processor use.
+    tokio::spawn(metrics::run_cpu_sampler(Duration::from_secs(5)));
+    // The country and operator databases are replaced once a month (scripts/geoip-update.sh).
     tokio::spawn(geoip::Shared::watch(st.clone()));
+    if st.admin.is_some() {
+        tokio::spawn(admin_push_worker.run());
+    }
     // Raises the registration proof-of-work during a registration surge (adaptive_pow.rs).
     let adaptive_pow = tokio::spawn(adaptive_pow::run(st.clone()));
     info!(

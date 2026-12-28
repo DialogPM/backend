@@ -14,9 +14,10 @@ use sqlx::{MySql, Transaction};
 use subtle::ConstantTimeEq;
 use tracing::info;
 
-use super::accounts::create_device;
+use super::accounts::{create_login_device, login_replaced};
 use super::{no_content, reply};
 use crate::auth::Principal;
+use crate::db::RowExt;
 use crate::error::{bad_request, conflict, gone, not_found, ApiError, ApiResult};
 use crate::ids;
 use crate::state::AppState;
@@ -31,6 +32,17 @@ const LOGIN_POLL_WAIT: Duration = Duration::from_secs(20);
 const POW_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000;
 const POW_CONTEXT: &[u8] = b"chatapp-register-pow-v1";
 const MAX_REPORT_ENVELOPES: usize = 20;
+/// Most messages a report may carry; the longest text of one and the longest comment, in
+/// characters.
+const MAX_REPORT_MESSAGES: usize = 20;
+const MAX_REPORT_TEXT: usize = 2000;
+const MAX_REPORT_COMMENT: usize = 500;
+/// Latest time a date can hold in the admin app (JavaScript).
+const MAX_REPORT_SENT_AT: i64 = 8_640_000_000_000_000;
+/// How long the comment and the messages of a report are kept (jobs.rs): after it was resolved,
+/// and after it was last made in any case.
+pub const REPORT_DETAILS_RESOLVED_KEEP_MS: i64 = 30 * 86_400_000;
+pub const REPORT_DETAILS_KEEP_MS: i64 = 90 * 86_400_000;
 
 const LOGIN_PENDING: i64 = 0;
 const LOGIN_APPROVED: i64 = 1;
@@ -48,6 +60,64 @@ struct ReportRequest {
     /// Optional category shown to the operator (see REPORT_REASONS).
     #[serde(default)]
     reason: Option<String>,
+    /// Optional words of the reporter.
+    #[serde(default)]
+    comment: Option<String>,
+    /// Optional last messages of the conversation, when the reporter chose to send them.
+    #[serde(default)]
+    messages: Vec<ReportMessage>,
+}
+
+/// A message as the reporter's app copied it (the server cannot verify it).
+#[derive(Deserialize, Serialize)]
+struct ReportMessage {
+    from_reporter: bool,
+    /// Unix ms, by the clock of whoever sent it.
+    sent_at: i64,
+    /// One of REPORT_MESSAGE_KINDS.
+    kind: String,
+    /// The text, or the caption of an attachment; empty only when `kind` is not "text".
+    #[serde(default)]
+    text: String,
+}
+
+/// Kinds of a message in a report.
+const REPORT_MESSAGE_KINDS: [&str; 6] = ["text", "image", "video", "audio", "file", "other"];
+
+/// The trimmed comment of a report (None: empty or absent).
+fn report_comment(comment: Option<&str>) -> Result<Option<String>, ApiError> {
+    let comment = comment.map(str::trim).filter(|c| !c.is_empty());
+    if comment.is_some_and(|c| c.chars().count() > MAX_REPORT_COMMENT) {
+        return Err(bad_request("comment must be at most 500 characters"));
+    }
+    Ok(comment.map(str::to_string))
+}
+
+/// The checked messages of a report as the JSON to store (None: none were sent).
+fn report_messages(messages: &[ReportMessage]) -> Result<Option<String>, ApiError> {
+    if messages.len() > MAX_REPORT_MESSAGES {
+        return Err(bad_request("messages has too many entries"));
+    }
+    for m in messages {
+        if !REPORT_MESSAGE_KINDS.contains(&m.kind.as_str()) {
+            return Err(bad_request("message kind must be one of text, image, video, audio, file, other"));
+        }
+        if !(0..=MAX_REPORT_SENT_AT).contains(&m.sent_at) {
+            return Err(bad_request("message sent_at is out of range"));
+        }
+        if m.text.chars().count() > MAX_REPORT_TEXT {
+            return Err(bad_request("message text must be at most 2000 characters"));
+        }
+        if m.kind == "text" && m.text.trim().is_empty() {
+            return Err(bad_request("a text message needs its text"));
+        }
+    }
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(messages)
+        .map(Some)
+        .map_err(|e| bad_request(format!("messages: {e}")))
 }
 
 /// Report categories a client may send with POST /v1/report.
@@ -73,6 +143,8 @@ pub async fn report_spam(State(st): State<AppState>, p: Principal, body: Body) -
     if req.envelope_ids.len() > MAX_REPORT_ENVELOPES {
         return Err(bad_request("envelope_ids has too many entries"));
     }
+    let comment = report_comment(req.comment.as_deref())?;
+    let messages = report_messages(&req.messages)?;
     let envelopes = req
         .envelope_ids
         .iter()
@@ -87,22 +159,27 @@ pub async fn report_spam(State(st): State<AppState>, p: Principal, body: Body) -
     let envelopes = (!envelopes.is_empty())
         .then(|| serde_json::to_string(&envelopes).unwrap_or_default());
     let now = crate::now_millis();
-    sqlx::query!(
-        "INSERT INTO spam_reports (reporter_id, reported_id, envelope_ids, reason, report_count, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 1, ?, ?)
+    sqlx::query(
+        "INSERT INTO spam_reports (reporter_id, reported_id, envelope_ids, reason, comment, messages, report_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
          ON DUPLICATE KEY UPDATE envelope_ids = COALESCE(VALUES(envelope_ids), envelope_ids),
-             reason = COALESCE(VALUES(reason), reason), report_count = report_count + 1,
+             reason = COALESCE(VALUES(reason), reason), comment = COALESCE(VALUES(comment), comment),
+             messages = COALESCE(VALUES(messages), messages), report_count = report_count + 1,
              updated_at = VALUES(updated_at), resolved_at = NULL, resolution = NULL, resolution_note = NULL",
-        &p.account,
-        &reported,
-        &envelopes,
-        reason,
-        now,
-        now
     )
+    .bind(&p.account)
+    .bind(&reported)
+    .bind(&envelopes)
+    .bind(reason)
+    .bind(&comment)
+    .bind(&messages)
+    .bind(now)
+    .bind(now)
     .execute(&st.db)
     .await?;
-    info!(reporter = %p.account, reported = %reported, "spam report");
+    // Not who reported whom: the admin API shows it to whom it concerns.
+    info!("spam report");
+    st.admin_push.event(crate::admin::push::Kind::Report);
     Ok(no_content())
 }
 
@@ -358,7 +435,25 @@ pub async fn login_poll(
 
 /// Creates the device of an approved login request and consumes the request.
 async fn finish_approved_login(st: &AppState, id: &str) -> ApiResult {
+    // Which account, before the transaction: its row is locked first, then the request, in the
+    // order of every other change to an account's devices.
+    let account = sqlx::query("SELECT account_id FROM login_requests WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?;
+    let Some(account) = account.map(|r| r.string("account_id")) else {
+        return Err(login_gone());
+    };
     let mut tx = st.db.begin().await?;
+    let acct = sqlx::query!(
+        "SELECT number AS `number: String`, wrapped_account_key, identity_key FROM accounts WHERE id = ? FOR UPDATE",
+        &account
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(acct) = acct else {
+        return Err(login_gone());
+    };
     let req = sqlx::query!(
         "SELECT account_id AS `account_id: String`, device_name AS `device_name: String`,
          platform AS `platform: String`, registration_id AS `registration_id: i64` FROM login_requests
@@ -371,26 +466,17 @@ async fn finish_approved_login(st: &AppState, id: &str) -> ApiResult {
     let Some(req) = req else {
         return Err(login_gone());
     };
-    let account = req.account_id;
-    let acct = sqlx::query!(
-        "SELECT number AS `number: String`, wrapped_account_key, identity_key FROM accounts WHERE id = ? FOR UPDATE",
-        &account
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(acct) = acct else {
-        return Err(login_gone());
-    };
     let device = DeviceInfo {
         name: req.device_name,
         platform: req.platform,
         registration_id: req.registration_id,
     };
-    let (device_id, token) = create_device(st, &mut tx, &account, &device).await?;
+    let (device_id, token, replaced) = create_login_device(st, &mut tx, &account, &device).await?;
     sqlx::query!("DELETE FROM login_requests WHERE id = ?", id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    login_replaced(st, &account, device_id, replaced);
     st.hub
         .send_event(&account, device_id, &json!({"kind": "devices_changed"}));
     info!(account = %account, device = device_id, "approved login");
@@ -512,6 +598,8 @@ pub async fn answer_login_request(
 struct LoginApprovalSetting {
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default, with = "b64")]
+    auth_key: Vec<u8>,
 }
 
 /// PUT /v1/account/login-approval {"enabled": bool}
@@ -520,6 +608,10 @@ pub async fn set_login_approval(State(st): State<AppState>, p: Principal, body: 
     let Some(enabled) = req.enabled else {
         return Err(bad_request("enabled is required"));
     };
+    // Turning it on needs nothing more.
+    if !enabled {
+        super::fresh_auth::check(&st, &p.account, &req.auth_key).await?;
+    }
     sqlx::query!("UPDATE accounts SET login_approval = ? WHERE id = ?", enabled, &p.account)
         .execute(&st.db)
         .await?;
@@ -530,6 +622,46 @@ pub async fn set_login_approval(State(st): State<AppState>, p: Principal, body: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(kind: &str, text: &str) -> ReportMessage {
+        ReportMessage { from_reporter: false, sent_at: 1_790_000_000_000, kind: kind.into(), text: text.into() }
+    }
+
+    #[test]
+    fn report_comments_are_trimmed_and_bounded() {
+        assert_eq!(report_comment(None).unwrap(), None);
+        assert_eq!(report_comment(Some("  \n")).unwrap(), None);
+        assert_eq!(report_comment(Some(" hi ")).unwrap().as_deref(), Some("hi"));
+        // Characters, not bytes.
+        assert!(report_comment(Some(&"\u{103}".repeat(500))).is_ok());
+        assert!(report_comment(Some(&"a".repeat(501))).is_err());
+    }
+
+    #[test]
+    fn report_messages_are_checked() {
+        assert_eq!(report_messages(&[]).unwrap(), None);
+        let json = report_messages(&[message("text", "hi"), message("image", "")]).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v[0], json!({"from_reporter": false, "sent_at": 1_790_000_000_000i64, "kind": "text", "text": "hi"}));
+        assert_eq!(v[1]["kind"], "image");
+
+        assert!(report_messages(&[message("text", " ")]).is_err());
+        assert!(report_messages(&[message("system", "hi")]).is_err());
+        assert!(report_messages(&[message("text", &"\u{103}".repeat(2000))]).is_ok());
+        assert!(report_messages(&[message("text", &"a".repeat(2001))]).is_err());
+        assert!(report_messages(&[ReportMessage { sent_at: -1, ..message("text", "hi") }]).is_err());
+        let many = |n: usize| (0..n).map(|_| message("text", "hi")).collect::<Vec<_>>();
+        assert!(report_messages(&many(20)).is_ok());
+        assert!(report_messages(&many(21)).is_err());
+    }
+
+    #[test]
+    fn reports_of_older_apps_still_parse() {
+        let req: ReportRequest = serde_json::from_value(json!({"account_id": "x"})).unwrap();
+        assert!(req.reason.is_none() && req.comment.is_none() && req.messages.is_empty());
+        // Who wrote a message is never guessed.
+        assert!(serde_json::from_value::<ReportRequest>(json!({"account_id": "x", "messages": [{"sent_at": 1, "kind": "text", "text": "hi"}]})).is_err());
+    }
 
     #[test]
     fn proof_of_work() {

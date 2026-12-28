@@ -2,30 +2,38 @@
 //! lists at least one Ed25519 public key; every request must be signed (auth.rs).
 //!
 //! It exposes operational and moderation data only: never message content (the server has
-//! none), never who talks to whom, never IP addresses.
+//! none, except the messages a user chose to send with an abuse report), never who talks to
+//! whom, never IP addresses.
 
+pub mod actions;
 pub mod attachments;
 pub mod auth;
 pub mod bots;
+pub mod call_reports;
+pub mod groups;
 pub mod logbuf;
 pub mod moderation;
 pub mod operator;
+pub mod push;
 pub mod usernames;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::mysql::MySqlRow;
 use sqlx::MySqlPool;
 use tracing::{debug, info};
 
@@ -40,6 +48,10 @@ use crate::state::AppState;
 const MAX_ADMIN_BODY: usize = 64 << 10;
 /// Failed signature checks allowed (all keys and clients together) before 429.
 const FAILED_AUTH_RULE: Rule = Rule::new(20, Duration::from_secs(60));
+/// Failed signature checks from one address before its requests are refused unread. The admin keys
+/// are public (`/v1/info`), so anybody can have a body read and a signature verified; far above
+/// what a wrong clock or key makes an admin app send, whose address this may be too.
+const FAILED_AUTH_IP_RULE: Rule = Rule::new(60, Duration::from_secs(60));
 const DAY_MS: i64 = 86_400_000;
 
 /// Admin state kept in `Inner::admin` (None: the admin API is disabled).
@@ -49,8 +61,12 @@ pub struct Admin {
 }
 
 impl Admin {
-    pub fn new(keys: &[[u8; 32]]) -> Option<Admin> {
-        (!keys.is_empty()).then(|| Admin { verifier: auth::Verifier::new(keys), failures: Limiter::new() })
+    pub fn new(cfg: &crate::config::Config) -> Option<Admin> {
+        let keys = &cfg.admin_public_keys;
+        (!keys.is_empty()).then(|| Admin {
+            verifier: auth::Verifier::with_origins(keys, &cfg.public_origins, cfg.admin_require_origin),
+            failures: Limiter::new(),
+        })
     }
 
     /// Periodic cleanup of expired nonces and limiter buckets.
@@ -72,22 +88,27 @@ pub fn routes(st: &AppState) -> Router<AppState> {
         .route("/v1/admin/countries", get(countries))
         .route("/v1/admin/platforms", get(platforms))
         .route("/v1/admin/groups", get(groups))
+        .route("/v1/admin/groups/list", get(groups::list))
+        .route("/v1/admin/groups/{id}", get(groups::detail))
         .route("/v1/admin/attachments", get(attachments::list))
         .route("/v1/admin/attachments/summary", get(attachments::summary))
         .route("/v1/admin/attachments/accounts", get(attachments::accounts))
         .route("/v1/admin/reports", get(list_reports))
+        .route("/v1/admin/reports/{id}", get(get_report))
         .route("/v1/admin/reports/{id}/resolve", post(resolve_report))
         .route("/v1/admin/accounts", get(search_accounts))
         .route("/v1/admin/accounts/{id}", get(get_account))
         .route("/v1/admin/accounts/{id}/ban", post(ban))
         .route("/v1/admin/accounts/{id}/unban", post(unban))
         .route("/v1/admin/accounts/{id}/logout", post(logout))
+        .route("/v1/admin/accounts/{id}/delete", post(delete_account))
         .route("/v1/admin/accounts/{id}/username/remove", post(usernames::remove))
         .route("/v1/admin/accounts/{id}/badge", post(operator::set_badge))
         .route("/v1/admin/accounts/{id}/unbadge", post(operator::remove_badge))
         .route("/v1/admin/badges", get(operator::list_badges))
         .route("/v1/admin/notices", get(operator::list_notices).post(operator::publish_notice))
         .route("/v1/admin/notices/{id}/delete", post(operator::delete_notice))
+        .route("/v1/admin/notices/media/{sha256}", put(operator::upload_media))
         .route("/v1/admin/usernames", get(usernames::list))
         .route("/v1/admin/usernames/matches", get(usernames::matches))
         .route("/v1/admin/usernames/block", post(usernames::block))
@@ -102,8 +123,26 @@ pub fn routes(st: &AppState) -> Router<AppState> {
         .route("/v1/admin/logs", get(logs))
         .route("/v1/admin/calls", get(calls))
         .route("/v1/admin/calls/feedback", get(call_feedback))
+        .route("/v1/admin/calls/reports", get(call_reports::list))
+        .route("/v1/admin/transfers", get(transfers))
         .route("/v1/admin/retention", get(retention))
+        .route("/v1/admin/actions", get(actions::list))
+        .route("/v1/admin/push", get(push::get).put(push::register))
+        .route("/v1/admin/push/kinds", put(push::set_kinds))
+        .route("/v1/admin/push/unregister", post(push::unregister))
         .route_layer(from_fn_with_state(st.clone(), require_signature))
+}
+
+/// The fingerprint of the key that signed a request, for the handlers that need to know whose it is.
+#[derive(Clone)]
+pub struct AdminKey(pub String);
+
+/// What every request with a good signature goes through before its handler.
+fn accepted(st: &AppState, fingerprint: &str, parts: &mut axum::http::request::Parts) {
+    // Never the query string or the body (they may hold account numbers or reasons).
+    info!(method = %parts.method, path = %parts.uri.path(), key = %fingerprint, "admin request");
+    parts.extensions.insert(AdminKey(fingerprint.to_string()));
+    st.admin_push.seen(fingerprint, push::device_of(&parts.headers));
 }
 
 pub fn is_admin_path(path: &str) -> bool {
@@ -115,7 +154,7 @@ async fn require_signature(State(st): State<AppState>, req: axum::extract::Reque
     let Some(admin) = st.admin.as_ref() else {
         return not_found("no such endpoint").into_response();
     };
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let path_q = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or_else(|| parts.uri.path());
     let hdr = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
     let signed = auth::SignedHeaders {
@@ -123,8 +162,31 @@ async fn require_signature(State(st): State<AppState>, req: axum::extract::Reque
         timestamp: hdr(auth::HEADER_TIMESTAMP),
         nonce: hdr(auth::HEADER_NONCE),
         signature: hdr(auth::HEADER_SIGNATURE),
+        version: hdr(auth::HEADER_VERSION),
     };
+    // In memory, for the limit only.
+    let ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| st.client_ip(&parts.headers, c.0))
+        .unwrap_or_default();
+    let ip_key = format!("admin-ip:{ip}");
+    if let Some(wait) = admin.failures.exhausted(&ip_key, FAILED_AUTH_IP_RULE) {
+        metrics::rate_limited("admin_auth");
+        return rate_limited(wait).into_response();
+    }
     let now = crate::now_millis();
+    // The file of a notice is far larger than any other body. Its path names its hash, which is
+    // what the signature covers, so the signature is verified before any of it is read.
+    if let Some(hash) = parts.uri.path().strip_prefix(operator::MEDIA_PATH) {
+        return match admin.verifier.verify_hash(parts.method.as_str(), path_q, &signed, hash, now) {
+            Ok(fingerprint) => {
+                accepted(&st, &fingerprint, &mut parts);
+                actions::recorded(&st, &fingerprint, axum::http::Request::from_parts(parts, body), next).await
+            }
+            Err(reason) => rejected(admin, reason, parts.uri.path(), &ip_key),
+        };
+    }
     // Headers first: a request without a configured key or with a stale timestamp is refused
     // before its body is read or any signature is verified.
     let checked = match admin.verifier.precheck(&signed, now) {
@@ -136,20 +198,23 @@ async fn require_signature(State(st): State<AppState>, req: axum::extract::Reque
     };
     match checked {
         Ok((fingerprint, bytes)) => {
-            // Never the query string or the body (they may hold account numbers or reasons).
-            info!(method = %parts.method, path = %parts.uri.path(), key = %fingerprint, "admin request");
-            next.run(axum::http::Request::from_parts(parts, Body::from(bytes))).await
+            accepted(&st, &fingerprint, &mut parts);
+            actions::recorded(&st, &fingerprint, axum::http::Request::from_parts(parts, Body::from(bytes)), next).await
         }
-        Err(reason) => {
-            metrics::inc(&metrics::FAILED_ADMIN_AUTH);
-            debug!(?reason, path = %parts.uri.path(), "admin request rejected");
-            if let Err(wait) = admin.failures.allow("admin-auth", FAILED_AUTH_RULE) {
-                metrics::rate_limited("admin_auth");
-                return rate_limited(wait).into_response();
-            }
-            unauthorized("unauthorized").into_response()
-        }
+        Err(reason) => rejected(admin, reason, parts.uri.path(), &ip_key),
     }
+}
+
+/// The answer to a request that is not properly signed: always the same, whatever the reason.
+fn rejected(admin: &Admin, reason: auth::Reject, path: &str, ip_key: &str) -> Response {
+    metrics::inc(&metrics::FAILED_ADMIN_AUTH);
+    debug!(?reason, path = %path, "admin request rejected");
+    let _ = admin.failures.allow(ip_key, FAILED_AUTH_IP_RULE);
+    if let Err(wait) = admin.failures.allow("admin-auth", FAILED_AUTH_RULE) {
+        metrics::rate_limited("admin_auth");
+        return rate_limited(wait).into_response();
+    }
+    unauthorized("unauthorized").into_response()
 }
 
 /// CORS for the admin API, so a desktop app's webview may call it directly: any origin may
@@ -165,7 +230,7 @@ pub async fn cors(State(st): State<AppState>, req: axum::extract::Request, next:
         h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT"));
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type, x-admin-key, x-admin-timestamp, x-admin-nonce, x-admin-signature"),
+            HeaderValue::from_static("content-type, x-admin-key, x-admin-timestamp, x-admin-nonce, x-admin-signature, x-admin-signature-version, x-admin-device"),
         );
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -230,6 +295,60 @@ fn note(v: Option<String>, name: &str) -> Result<Option<String>, ApiError> {
 static OVERVIEW_CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
 const OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(10);
 
+/// The size of the queue is a scan of every queued message's content: seconds on a large queue.
+/// No request waits for it once a size is known: the overview answers with the last one, and
+/// one older than `QUEUED_BYTES_TTL` starts a single scan in the background for the answers
+/// after it. Only the first request after a start or after the queue was emptied from the
+/// admin (`purge_queue`) waits, and requests arriving meanwhile wait for that same scan.
+static QUEUED_BYTES_CACHE: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+const QUEUED_BYTES_TTL: Duration = Duration::from_secs(300);
+/// Held by the one scan that runs.
+static QUEUED_BYTES_SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Raised when the queue is emptied: a scan started before that does not write its size.
+static QUEUED_BYTES_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+async fn scan_queued_bytes(db: &MySqlPool) -> Result<i64, sqlx::Error> {
+    let epoch = QUEUED_BYTES_EPOCH.load(Ordering::SeqCst);
+    let v = scalar(db, "SELECT CAST(COALESCE(SUM(LENGTH(content)), 0) AS SIGNED) AS v FROM envelopes", &[])
+        .await?
+        .unwrap_or(0);
+    if QUEUED_BYTES_EPOCH.load(Ordering::SeqCst) == epoch {
+        *QUEUED_BYTES_CACHE.lock().unwrap() = Some((Instant::now(), v));
+    }
+    Ok(v)
+}
+
+fn forget_queued_bytes() {
+    QUEUED_BYTES_EPOCH.fetch_add(1, Ordering::SeqCst);
+    *QUEUED_BYTES_CACHE.lock().unwrap() = None;
+}
+
+async fn queued_bytes(db: &MySqlPool) -> Result<i64, sqlx::Error> {
+    let known = *QUEUED_BYTES_CACHE.lock().unwrap();
+    if let Some((at, v)) = known {
+        if at.elapsed() >= QUEUED_BYTES_TTL {
+            // Not started when a scan already runs.
+            if let Ok(scan) = QUEUED_BYTES_SCAN.try_lock() {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    let _scan = scan;
+                    if let Err(e) = scan_queued_bytes(&db).await {
+                        debug!(error = %e, "queue size scan failed");
+                    }
+                });
+            }
+        }
+        return Ok(v);
+    }
+    let _scan = QUEUED_BYTES_SCAN.lock().await;
+    // The scan this one waited for may have left its size.
+    let known = *QUEUED_BYTES_CACHE.lock().unwrap();
+    match known {
+        Some((_, v)) => Ok(v),
+        None => scan_queued_bytes(db).await,
+    }
+}
+
 async fn db_overview(db: &MySqlPool) -> Result<Value, sqlx::Error> {
     if let Some((at, v)) = OVERVIEW_CACHE.lock().unwrap().as_ref() {
         if at.elapsed() < OVERVIEW_CACHE_TTL {
@@ -244,13 +363,16 @@ async fn db_overview(db: &MySqlPool) -> Result<Value, sqlx::Error> {
     let new_7d = n(scalar(db, "SELECT COUNT(*) AS v FROM accounts WHERE created_at >= ?", &[d7]).await?);
     let banned = n(scalar(db, "SELECT COUNT(*) AS v FROM accounts WHERE banned_at IS NOT NULL", &[]).await?);
     let devices_total = n(scalar(db, "SELECT COUNT(*) AS v FROM devices", &[]).await?);
+    // "Active": the device reached the server (a request or its connection; a phone woken by a
+    // push counts), noted at most once a minute (auth::LAST_SEEN_UPDATE_INTERVAL).
+    let active_1h = n(scalar(db, "SELECT COUNT(*) AS v FROM devices WHERE last_seen_at >= ?", &[now - DAY_MS / 24]).await?);
     let active_24h = n(scalar(db, "SELECT COUNT(*) AS v FROM devices WHERE last_seen_at >= ?", &[d1]).await?);
     let active_7d = n(scalar(db, "SELECT COUNT(*) AS v FROM devices WHERE last_seen_at >= ?", &[d7]).await?);
-    let env = sqlx::query!(
-        "SELECT COUNT(*) AS `n?: i64`, CAST(COALESCE(SUM(LENGTH(content)), 0) AS SIGNED) AS `b?: i64`, MIN(server_timestamp) AS `o?: i64` FROM envelopes",
-    )
-    .fetch_one(db)
-    .await?;
+    // Counting and the oldest row read only an index; the size reads every queued message, so
+    // it is refreshed far less often (QUEUED_BYTES_TTL).
+    let queued = n(scalar(db, "SELECT COUNT(*) AS v FROM envelopes", &[]).await?);
+    let oldest_queued = scalar(db, "SELECT MIN(server_timestamp) AS v FROM envelopes", &[]).await?;
+    let queued_bytes = if queued == 0 { 0 } else { queued_bytes(db).await? };
     let att = sqlx::query!(
         "SELECT COUNT(*) AS `n?: i64`, CAST(COALESCE(SUM(size), 0) AS SIGNED) AS `b?: i64` FROM attachments WHERE state = ?",
         crate::api::attachments::ATTACHMENT_UPLOADED
@@ -279,11 +401,11 @@ async fn db_overview(db: &MySqlPool) -> Result<Value, sqlx::Error> {
             // Aliases that exist, and the accounts that have at least one.
             "aliases": aliases.i64("total"), "with_aliases": aliases.i64("accounts"),
         },
-        "devices": {"total": devices_total, "active_24h": active_24h, "active_7d": active_7d},
+        "devices": {"total": devices_total, "active_1h": active_1h, "active_24h": active_24h, "active_7d": active_7d},
         "messages": {
-            "queued_envelopes": env.n.unwrap_or(0),
-            "queued_bytes": env.b.unwrap_or(0),
-            "oldest_queued_at": env.o,
+            "queued_envelopes": queued,
+            "queued_bytes": queued_bytes,
+            "oldest_queued_at": oldest_queued,
         },
         "storage": {
             "attachments_count": att.n.unwrap_or(0),
@@ -344,7 +466,7 @@ fn system_info() -> Value {
             .and_then(|kb| kb.parse::<u64>().ok())
             .map(|kb| kb * 1024)
     };
-    let (disk_total, disk_avail) = statvfs_root().map_or((None, None), |(t, a)| (Some(t), Some(a)));
+    let (disk_total, disk_avail) = disk_space().map_or((None, None), |(t, a)| (Some(t), Some(a)));
     json!({
         "load_avg": load,
         "mem_total_bytes": mem("MemTotal"),
@@ -352,11 +474,16 @@ fn system_info() -> Value {
         "disk_total_bytes": disk_total,
         "disk_available_bytes": disk_avail,
         "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
+        // Processor time in use over the last few seconds, of all cores together: by the
+        // whole machine and by this process (metrics::run_cpu_sampler).
+        "cpu_percent": metrics::cpu_percent(),
+        "process_cpu_percent": metrics::process_cpu_percent(),
     })
 }
 
+/// Total and available bytes of the disk the server runs on.
 #[cfg(target_os = "linux")]
-fn statvfs_root() -> Option<(u64, u64)> {
+fn disk_space() -> Option<(u64, u64)> {
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: a valid NUL-terminated path and a properly sized out-parameter.
     let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut s) };
@@ -368,6 +495,11 @@ fn statvfs_root() -> Option<(u64, u64)> {
 }
 
 #[cfg(not(target_os = "linux"))]
+fn disk_space() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
 fn system_info() -> Value {
     json!({
         "load_avg": null,
@@ -376,6 +508,9 @@ fn system_info() -> Value {
         "disk_total_bytes": null,
         "disk_available_bytes": null,
         "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
+        // Never sampled where /proc is missing: both are null.
+        "cpu_percent": metrics::cpu_percent(),
+        "process_cpu_percent": metrics::process_cpu_percent(),
     })
 }
 
@@ -408,6 +543,8 @@ async fn overview(State(st): State<AppState>) -> ApiResult {
             "push_enabled": st.push.enabled(),
             "voip_push_enabled": st.push.voip_enabled(),
             "turn_enabled": !st.cfg.turn_urls.is_empty(),
+            // Large group calls: a media server is configured and the setting is on.
+            "sfu_enabled": s.large_calls(&st.cfg),
             "groups_v2": crate::api::groups_v2::default_on(),
             "max_devices": s.max_devices,
         }),
@@ -683,6 +820,18 @@ async fn stats(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
     for r in rows {
         by_day.insert((r.day, r.metric), r.value);
     }
+    // Accounts deleted per day, from the numbers they leave behind (account_numbers keeps the
+    // number of a deleted account and when it went): by its owner, by the operator, or for
+    // inactivity; those are the ones whose recovery key is kept, so they can come back. An
+    // account restored since is not counted.
+    let gone = sqlx::query(
+        "SELECT deleted_at DIV 86400000 AS day, COUNT(*) AS n, COALESCE(SUM(recovery_public_key IS NOT NULL), 0) AS inactive
+         FROM account_numbers WHERE deleted_at >= ? GROUP BY deleted_at DIV 86400000",
+    )
+    .bind(first * metrics::DAY_MS)
+    .fetch_all(&st.db)
+    .await?;
+    let gone: HashMap<i64, (i64, i64)> = gone.iter().map(|r| (r.i64("day"), (r.i64("n"), r.i64("inactive")))).collect();
     let out: Vec<Value> = (first..=today)
         .map(|d| {
             let mut m = serde_json::Map::new();
@@ -690,6 +839,9 @@ async fn stats(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
             for metric in metrics::DAILY_METRICS {
                 m.insert(metric.into(), by_day.get(&(d, metric.to_string())).copied().unwrap_or(0).into());
             }
+            let (deleted, inactive) = gone.get(&d).copied().unwrap_or_default();
+            m.insert("accounts_deleted".into(), deleted.into());
+            m.insert("accounts_deleted_inactive".into(), inactive.into());
             Value::Object(m)
         })
         .collect();
@@ -712,7 +864,8 @@ async fn list_reports(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiR
     // nosemgrep: dialog-sql-built-with-format -- only one of the fixed WHERE clauses chosen just above is joined in
     let rows = sqlx::query(&format!(
         "SELECT r.id, r.created_at, r.updated_at, r.reporter_id, r.reported_id, a.number, r.reason,
-                r.envelope_ids, r.report_count, r.resolved_at, r.resolution, r.resolution_note
+                r.envelope_ids, r.report_count, r.resolved_at, r.resolution, r.resolution_note,
+                r.comment, JSON_LENGTH(r.messages) AS message_count
          FROM spam_reports r LEFT JOIN accounts a ON a.id = r.reported_id
          {filter} ORDER BY r.updated_at DESC, r.id DESC LIMIT ? OFFSET ?"
     ))
@@ -720,31 +873,66 @@ async fn list_reports(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiR
     .bind(offset)
     .fetch_all(&st.db)
     .await?;
-    let items: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            let resolved_at = r.opt_i64("resolved_at");
-            json!({
-                "id": r.i64("id"),
-                "created_at": r.i64("created_at"),
-                "updated_at": r.i64("updated_at"),
-                "reporter_account_id": r.string("reporter_id"),
-                "reported_account_id": r.string("reported_id"),
-                "reported_number": r.opt_string("number"),
-                "reason": r.opt_string("reason"),
-                "envelope_count": r
-                    .opt_string("envelope_ids")
-                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                    .map_or(0, |v| v.len()),
-                "report_count": r.i64("report_count"),
-                "status": if resolved_at.is_some() { "resolved" } else { "open" },
-                "resolved_at": resolved_at,
-                "resolution": r.opt_string("resolution"),
-                "note": r.opt_string("resolution_note"),
-            })
-        })
-        .collect();
+    let items: Vec<Value> = rows.iter().map(report_item).collect();
     Ok(reply(StatusCode::OK, json!({"total": total, "items": items})))
+}
+
+/// A report as the list shows it.
+fn report_item(r: &MySqlRow) -> Value {
+    let resolved_at = r.opt_i64("resolved_at");
+    json!({
+        "id": r.i64("id"),
+        "created_at": r.i64("created_at"),
+        "updated_at": r.i64("updated_at"),
+        "reporter_account_id": r.string("reporter_id"),
+        "reported_account_id": r.string("reported_id"),
+        "reported_number": r.opt_string("number"),
+        "reason": r.opt_string("reason"),
+        "comment": r.opt_string("comment"),
+        "message_count": r.opt_i64("message_count").unwrap_or(0),
+        "envelope_count": r
+            .opt_string("envelope_ids")
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .map_or(0, |v| v.len()),
+        "report_count": r.i64("report_count"),
+        "status": if resolved_at.is_some() { "resolved" } else { "open" },
+        "resolved_at": resolved_at,
+        "resolution": r.opt_string("resolution"),
+        "note": r.opt_string("resolution_note"),
+    })
+}
+
+/// Whether the comment and messages of a report are past their time (jobs.rs clears them).
+fn report_details_expired(updated_at: i64, resolved_at: Option<i64>, now: i64) -> bool {
+    use crate::api::security::{REPORT_DETAILS_KEEP_MS, REPORT_DETAILS_RESOLVED_KEEP_MS};
+    updated_at < now - REPORT_DETAILS_KEEP_MS || resolved_at.is_some_and(|t| t < now - REPORT_DETAILS_RESOLVED_KEEP_MS)
+}
+
+/// GET /v1/admin/reports/{id}: one report with the messages its reporter chose to send.
+async fn get_report(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let id: u64 = id.parse().map_err(|_| bad_request("report id must be a number"))?;
+    let row = sqlx::query(
+        "SELECT r.id, r.created_at, r.updated_at, r.reporter_id, r.reported_id, a.number, r.reason,
+                r.envelope_ids, r.report_count, r.resolved_at, r.resolution, r.resolution_note,
+                r.comment, r.messages, JSON_LENGTH(r.messages) AS message_count
+         FROM spam_reports r LEFT JOIN accounts a ON a.id = r.reported_id WHERE r.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(|| not_found("unknown report"))?;
+    let messages: Vec<Value> = row
+        .opt_string("messages")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if !messages.is_empty() {
+        info!(report = id, messages = messages.len(), "admin opened the messages of a report");
+    }
+    let mut out = report_item(&row);
+    out["messages"] = Value::Array(messages);
+    out["details_expired"] =
+        report_details_expired(row.i64("updated_at"), row.opt_i64("resolved_at"), crate::now_millis()).into();
+    Ok(reply(StatusCode::OK, out))
 }
 
 #[derive(Deserialize)]
@@ -1019,6 +1207,26 @@ async fn do_ban(st: &AppState, account: &str, reason: Option<&str>) -> Result<Op
     Ok(out)
 }
 
+/// Deletes an account for good, as its owner could from the app: its devices sign out and
+/// wipe themselves, its messages, keys, profile and files go, it leaves its groups. The
+/// account number stays retired and the username reserved; nothing can restore it.
+async fn delete_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let id = account_id(&id)?;
+    // Not tied to the request: the deletion completes even if the admin app goes away.
+    let (st2, id2) = (st.clone(), id.clone());
+    let deleted = tokio::spawn(async move {
+        crate::api::accounts::delete_account_data(&st2, &id2, crate::api::accounts::Deletion::Admin).await
+    })
+    .await
+    .map_err(|e| crate::error::internal_from("delete account task", e))??;
+    if !deleted {
+        return Err(not_found("unknown account"));
+    }
+    *OVERVIEW_CACHE.lock().unwrap() = None;
+    info!(account = %id, "admin deleted account");
+    Ok(no_content())
+}
+
 #[derive(Deserialize)]
 struct BanRequest {
     #[serde(default)]
@@ -1057,7 +1265,18 @@ async fn logout(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult
 // --- settings ---------------------------------------------------------------------------------
 
 async fn get_settings(State(st): State<AppState>) -> ApiResult {
-    Ok(reply(StatusCode::OK, st.settings.describe()))
+    Ok(reply(StatusCode::OK, settings_reply(&st)))
+}
+
+/// The settings, plus the read-only facts the panel needs to explain them: `sfu_configured`,
+/// whether a media server is configured at all (without one `calls_large_enabled` does nothing).
+fn settings_reply(st: &AppState) -> Value {
+    with_settings_facts(st.settings.describe(), &st.cfg)
+}
+
+fn with_settings_facts(mut settings: Value, cfg: &crate::config::Config) -> Value {
+    settings["sfu_configured"] = (!cfg.sfu_url.is_empty()).into();
+    settings
 }
 
 async fn put_settings(State(st): State<AppState>, body: Body) -> ApiResult {
@@ -1066,7 +1285,7 @@ async fn put_settings(State(st): State<AppState>, body: Body) -> ApiResult {
     st.settings.save(&st.db, &changes).await?;
     let names: Vec<&str> = changes.iter().map(|(n, _)| *n).collect();
     info!(settings = ?names, "admin changed settings");
-    Ok(reply(StatusCode::OK, st.settings.describe()))
+    Ok(reply(StatusCode::OK, settings_reply(&st)))
 }
 
 /// Deletes undelivered messages (queued envelopes): all of them, or only those waiting for
@@ -1101,6 +1320,9 @@ async fn purge_queue(State(st): State<AppState>, body: Body) -> ApiResult {
         }
         _ => return Err(bad_request("scope must be \"all\" or \"inactive\"")),
     };
+    // The dashboard shows the emptied queue at once, not the sizes kept from before.
+    forget_queued_bytes();
+    *OVERVIEW_CACHE.lock().unwrap() = None;
     info!(scope = %req.scope, deleted, "admin purged queued messages");
     Ok(reply(StatusCode::OK, json!({ "deleted": deleted })))
 }
@@ -1245,7 +1467,85 @@ async fn call_feedback(State(st): State<AppState>, RawQuery(q): RawQuery) -> Api
     .fetch_all(&st.db)
     .await?;
     let rows: Vec<(i64, String, i64)> = rows.iter().map(|r| (r.i64("day"), r.string("metric"), r.i64("value"))).collect();
-    Ok(reply(StatusCode::OK, call_feedback_summary(&rows, first, today)))
+    let mut summary = call_feedback_summary(&rows, first, today);
+    // Reports of bad calls kept over the same days (GET /v1/admin/calls/reports).
+    summary["reports"] = json!(call_reports::count_since(&st.db, first * metrics::DAY_MS).await?);
+    Ok(reply(StatusCode::OK, summary))
+}
+
+// --- GET /transfers -------------------------------------------------------------------------
+
+/// Direct file transfers of the last days from their rows of daily_stats
+/// (metrics::transfer_report): (day, metric, value). Totals only; the server never sees the
+/// files, and what the sending apps report names no account and no conversation.
+fn transfers_summary(rows: &[(i64, String, i64)], first: i64, today: i64) -> Value {
+    let mut events: std::collections::BTreeMap<&str, i64> = Default::default();
+    let mut systems: std::collections::BTreeMap<String, [i64; 3]> = Default::default();
+    let mut sizes: std::collections::BTreeMap<String, [i64; 2]> = Default::default();
+    // (offered, done, failed, accounts)
+    let mut days: std::collections::BTreeMap<i64, [i64; 4]> = Default::default();
+    for (day, metric, value) in rows {
+        let parts: Vec<&str> = metric.split(':').collect();
+        match parts.as_slice() {
+            ["ft", event, system] => {
+                let Some(event) = metrics::TRANSFER_EVENTS.iter().copied().find(|e| e == event) else { continue };
+                *events.entry(event).or_default() += *value;
+                if let Some(i) = ["offered", "done", "failed"].iter().position(|e| *e == event) {
+                    systems.entry(system.to_string()).or_default()[i] += *value;
+                    days.entry(*day).or_default()[i] += *value;
+                }
+            }
+            ["fz", event, size] => {
+                if let Some(i) = ["offered", "done"].iter().position(|e| e == event) {
+                    sizes.entry(size.to_string()).or_default()[i] += *value;
+                }
+            }
+            [metrics::TRANSFER_ACCOUNTS] => days.entry(*day).or_default()[3] += *value,
+            _ => {}
+        }
+    }
+    let n = |e: &str| events.get(e).copied().unwrap_or(0);
+    let systems: Vec<Value> = metrics::SYSTEMS
+        .iter()
+        .filter_map(|s| systems.get(*s).filter(|v| v[0] > 0).map(|v| json!({"system": s, "offered": v[0], "done": v[1], "failed": v[2]})))
+        .collect();
+    let sizes: Vec<Value> = metrics::TRANSFER_SIZES
+        .iter()
+        .map(|z| {
+            let v = sizes.get(*z).copied().unwrap_or_default();
+            json!({"size": z, "offered": v[0], "done": v[1]})
+        })
+        .collect();
+    let series: Vec<Value> = (first..=today)
+        .map(|d| {
+            let v = days.get(&d).copied().unwrap_or_default();
+            json!({"date": metrics::date_string(d), "offered": v[0], "done": v[1], "failed": v[2], "accounts": v[3]})
+        })
+        .collect();
+    json!({
+        "days": today - first + 1,
+        "offered": n("offered"), "accepted": n("accepted"), "done": n("done"),
+        "declined": n("declined"), "cancelled": n("cancelled"), "failed": n("failed"),
+        "sizes": sizes, "systems": systems, "series": series,
+    })
+}
+
+async fn transfers(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResult {
+    let p = params(&q);
+    let days = int_param(&p, "days", 30, 1, 365)?;
+    metrics::flush(&st.db).await;
+    let today = metrics::day_of(crate::now_millis());
+    let first = today - days + 1;
+    let rows = sqlx::query(
+        "SELECT day, metric, value FROM daily_stats
+         WHERE day >= ? AND day <= ? AND (metric LIKE 'ft:%' OR metric LIKE 'fz:%' OR metric = 'ft_accounts')",
+    )
+    .bind(first)
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let rows: Vec<(i64, String, i64)> = rows.iter().map(|r| (r.i64("day"), r.string("metric"), r.i64("value"))).collect();
+    Ok(reply(StatusCode::OK, transfers_summary(&rows, first, today)))
 }
 
 // --- GET /retention -------------------------------------------------------------------------
@@ -1346,6 +1646,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn report_details_expire() {
+        let now = 1_000 * DAY_MS;
+        assert!(!report_details_expired(now - 89 * DAY_MS, None, now));
+        assert!(report_details_expired(now - 91 * DAY_MS, None, now));
+        assert!(!report_details_expired(now - 31 * DAY_MS, Some(now - 29 * DAY_MS), now));
+        assert!(report_details_expired(now - 32 * DAY_MS, Some(now - 31 * DAY_MS), now));
+    }
+
+    /// The settings answer says whether a media server is configured, beside the settings.
+    #[test]
+    fn settings_say_whether_a_media_server_is_configured() {
+        let rt = crate::settings::Runtime::new(crate::settings::Settings::from_config(&crate::config::Config::default()));
+        let none = with_settings_facts(rt.describe(), &crate::config::Config::default());
+        assert_eq!(none["sfu_configured"], false);
+        assert_eq!(none["calls_large_enabled"], json!({"value": false, "source": "env"}));
+        let cfg = crate::config::Config { sfu_url: "https://sfu.example.com".into(), ..Default::default() };
+        let some = with_settings_facts(rt.describe(), &cfg);
+        assert_eq!(some["sfu_configured"], true);
+        assert_eq!(some["calls_large_enabled"]["value"], false, "configured does not mean on");
+        // It is not a setting: it cannot be written.
+        assert!(crate::settings::validate_changes(&json!({"sfu_configured": true})).is_err());
+    }
+
+    #[test]
     fn platforms_always_list_every_group() {
         let t = |devices, new_devices, active_devices, active_accounts| PlatformTotals { devices, new_devices, active_devices, active_accounts };
         let items = platform_items(&[("linux".into(), t(4, 1, 3, 2)), ("android".into(), t(10, 5, 8, 7)), ("bogus".into(), t(9, 9, 9, 9))]);
@@ -1394,6 +1718,39 @@ mod tests {
         assert!(is_admin_path("/v1/admin"));
         assert!(!is_admin_path("/v1/administrator"));
     }
+    #[test]
+    fn direct_transfers_are_summed_by_outcome_size_system_and_day() {
+        let rows = vec![
+            (100, "ft:offered:android".to_string(), 4),
+            (100, "ft:accepted:android".to_string(), 3),
+            (100, "ft:done:android".to_string(), 2),
+            (101, "ft:failed:android".to_string(), 1),
+            (101, "ft:offered:windows".to_string(), 1),
+            (101, "ft:declined:windows".to_string(), 1),
+            (101, "ft:made_up:windows".to_string(), 9),
+            (100, "fz:offered:10mb".to_string(), 3),
+            (100, "fz:offered:more".to_string(), 1),
+            (100, "fz:done:10mb".to_string(), 2),
+            (100, "ft_accounts".to_string(), 2),
+            (101, "ft_accounts".to_string(), 1),
+            (101, "registrations".to_string(), 9),
+        ];
+        let v = transfers_summary(&rows, 100, 102);
+        assert_eq!((v["offered"].clone(), v["accepted"].clone(), v["done"].clone()), (json!(5), json!(3), json!(2)));
+        assert_eq!((v["declined"].clone(), v["cancelled"].clone(), v["failed"].clone()), (json!(1), json!(0), json!(1)));
+        assert_eq!(v["systems"], json!([
+            {"system": "android", "offered": 4, "done": 2, "failed": 1},
+            {"system": "windows", "offered": 1, "done": 0, "failed": 0},
+        ]));
+        assert_eq!(v["sizes"][0], json!({"size": "10mb", "offered": 3, "done": 2}));
+        assert_eq!(v["sizes"][3], json!({"size": "more", "offered": 1, "done": 0}));
+        assert_eq!(v["sizes"].as_array().unwrap().len(), 4);
+        assert_eq!(v["series"][0], json!({"date": metrics::date_string(100), "offered": 4, "done": 2, "failed": 0, "accounts": 2}));
+        assert_eq!(v["series"][1], json!({"date": metrics::date_string(101), "offered": 1, "done": 0, "failed": 1, "accounts": 1}));
+        assert_eq!(v["series"][2]["offered"], 0);
+        assert_eq!(transfers_summary(&[], 100, 100)["offered"], 0);
+    }
+
     #[test]
     fn call_ratings_are_summed_by_kind_system_and_day() {
         let rows = vec![

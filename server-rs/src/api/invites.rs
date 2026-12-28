@@ -185,7 +185,16 @@ struct LookupRequest {
     token: Vec<u8>,
 }
 
-/// POST /v1/invites/lookup: the preview of a link (any account holding it).
+/// Whether a lookup answers with the link's blob. Without approval the blob holds the group's
+/// current key, and a conference keeps its link when somebody is removed: an account banned from
+/// the group does not get it. With approval there is no key in it, only the preview, and the apps
+/// need that to tell someone turned away from a call link's lobby that they were.
+fn gives_blob(is_member: bool, banned: bool, approval: bool) -> bool {
+    is_member || !banned || approval
+}
+
+/// POST /v1/invites/lookup: the preview of a link (any account holding it). An account banned
+/// from the group learns that it is, and gets no blob from a link without approval.
 pub async fn lookup(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
     st.rate_limit(
         &format!("invite:acct:{}", p.account),
@@ -203,16 +212,20 @@ pub async fn lookup(State(st): State<AppState>, p: Principal, body: Body) -> Api
     .fetch_one(&st.db)
     .await?
     .n;
+    let is_member = find_member(&members, &p.account).is_some();
+    // Read after the blob: a removal bans the account before the blob gets the new key.
+    let banned = is_banned(&st.db, &inv.group_id, &p.account).await?;
+    let blob = gives_blob(is_member, banned, inv.approval).then(|| b64::encode(&inv.blob));
     Ok(reply(
         StatusCode::OK,
         json!({
             "group_id": inv.group_id,
             "approval": inv.approval,
-            "blob": b64::encode(&inv.blob),
+            "blob": blob,
             "member_count": members.len(),
-            "is_member": find_member(&members, &p.account).is_some(),
+            "is_member": is_member,
             "requested": requested > 0,
-            "banned": is_banned(&st.db, &inv.group_id, &p.account).await?,
+            "banned": banned,
         }),
     ))
 }
@@ -418,6 +431,19 @@ pub async fn delete_join_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_banned_account_gets_no_group_key() {
+        assert!(!gives_blob(false, true, false));
+        // No key in the blob of a link with approval.
+        assert!(gives_blob(false, true, true));
+        // Everyone else, whatever the link.
+        for approval in [false, true] {
+            assert!(gives_blob(false, false, approval));
+            assert!(gives_blob(true, false, approval));
+            assert!(gives_blob(true, true, approval));
+        }
+    }
 
     #[test]
     fn invite_tokens() {

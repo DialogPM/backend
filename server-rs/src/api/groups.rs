@@ -12,7 +12,7 @@ use sqlx::{MySql, Transaction};
 
 use super::invites::{count_join_requests, load_invite};
 use super::messages::{
-    deliver, insert_envelopes, validate_content, validate_timestamp, Envelope, ENVELOPE_SENDER_KEY,
+    deliver_wake, insert_envelopes, validate_content, validate_timestamp, Envelope, ENVELOPE_SENDER_KEY,
 };
 use super::{no_content, reply};
 use crate::auth::Principal;
@@ -598,6 +598,7 @@ pub async fn put_metadata(
     )
     .execute(&mut *m.tx)
         .await?;
+    super::attachments::avatar_replaced(&mut m.tx, &p.account, m.g.avatar_id.as_deref(), req.avatar_id.as_deref()).await?;
     finish_mutation(&st, m, true).await?;
     Ok(no_content())
 }
@@ -817,6 +818,11 @@ struct GroupSendRequest {
     content: Vec<u8>,
     #[serde(default)]
     recipients: Option<Vec<GroupRecipient>>,
+    /// Set by the sender's client on a message sent without sound: the push for it, if any,
+    /// makes none. Not stored and not passed on in the envelope (the recipient's app reads it in
+    /// the encrypted content).
+    #[serde(default)]
+    quiet: bool,
 }
 
 type RecipientRef = (String, i64);
@@ -909,11 +915,43 @@ pub async fn group_send(
         }
     };
     crate::metrics::group_send(envs.len());
-    deliver(&st, &envs, req.online);
+    deliver_wake(&st, &envs, req.online, Some(&crate::push::Wake::message(req.quiet)));
+    // Online sends (typing) are not messages and are never stored, so they do not count.
+    if !req.online {
+        note_group_activity(&st, &gid, server_ts).await;
+    }
     Ok(reply(
         StatusCode::OK,
         json!({"server_timestamp": server_ts}),
     ))
+}
+
+/// How coarse the stored time of a group's last message is: one minute.
+const GROUP_ACTIVITY_STEP_MS: i64 = 60_000;
+
+/// The minute a send at `ts` is recorded as (its start).
+fn group_activity_minute(ts: i64) -> i64 {
+    ts - ts.rem_euclid(GROUP_ACTIVITY_STEP_MS)
+}
+
+/// Records when the group last carried a message (chat_groups.last_message_at), for the
+/// operator's list of groups. Only the minute is kept, and the row is written at most once a
+/// minute: a busy group does not turn every send into a write. Run after the send's own
+/// transaction (which holds the group row in share mode, so an update inside it could deadlock
+/// with a concurrent sender); a failure only loses this hint, never the message.
+async fn note_group_activity(st: &AppState, gid: &str, server_ts: i64) {
+    let minute = group_activity_minute(server_ts);
+    let res = sqlx::query(
+        "UPDATE chat_groups SET last_message_at = ? WHERE id = ? AND (last_message_at IS NULL OR last_message_at < ?)",
+    )
+    .bind(minute)
+    .bind(gid)
+    .bind(minute)
+    .execute(&st.db)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!(group = %gid, error = %e, "group send: could not record the time of the last message");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1044,14 @@ mod tests {
             parse_account_ids("members", &[b, "not-a-uuid".into()], 10).unwrap_err().status,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn group_activity_is_kept_to_the_minute() {
+        // Sends within one minute map to the same value, so the guarded update writes once.
+        assert_eq!(group_activity_minute(1_700_000_040_000), 1_700_000_040_000);
+        assert_eq!(group_activity_minute(1_700_000_099_999), 1_700_000_040_000);
+        assert_eq!(group_activity_minute(1_700_000_100_000), 1_700_000_100_000);
     }
 
     #[test]

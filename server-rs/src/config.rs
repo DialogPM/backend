@@ -29,11 +29,19 @@ pub struct Config {
     pub attachment_ttl_days: i64,
     /// Bounds what one account may upload per 24 hours (storage abuse).
     pub attachment_daily_bytes: i64,
+    /// Bounds what the avatars of one account take up in all: they do not expire like the
+    /// attachments of messages (api/attachments.rs).
+    pub avatar_total_bytes: i64,
+    /// Largest video of an operator notice, in MiB (admin/operator.rs).
+    pub notice_media_max_mb: i64,
     pub message_ttl_days: i64,
     pub vault_quota_bytes: i64,
     /// Linked devices not seen for this many days are unlinked (the most recently active
     /// device of an account is always kept); 0 disables.
     pub inactive_device_days: i64,
+    /// A login to an account at its device limit takes the place of the device idle the longest,
+    /// if that one was not used for this many hours (api/accounts.rs); 0 = the login is refused.
+    pub login_replaces_idle_device_hours: i64,
     /// Delete accounts none of whose devices connected for the period chosen by their user
     /// (docs/API.md, "Inactive account deletion"). Off: the choices are kept, nothing is deleted.
     pub inactive_account_deletion: bool,
@@ -66,14 +74,28 @@ pub struct Config {
     pub apns_team_id: String,
     /// apns-topic of VoIP pushes: the app's bundle id + ".voip".
     pub apns_topic: String,
+    /// apns-topic of the pushes for the admin app: its bundle id (admin/push.rs). The APNs
+    /// environment of those is the one each phone registered with, not `apns_sandbox`.
+    pub apns_admin_topic: String,
     /// APNs development environment (apps signed for development); production otherwise.
     pub apns_sandbox: bool,
 
     /// turn:/turns: URLs of a coturn server using "use-auth-secret" with `turn_secret`.
     pub turn_urls: Vec<String>,
+    /// TLS port of the same TURN servers (CHATAPP_TURN_TLS_PORT, usually 443; 0 = none): every
+    /// host of `turn_urls` is also offered as `turns:<host>:<port>?transport=tcp`, so calls
+    /// connect on networks that let only HTTPS through. See api/calls.rs `turn_url_variants`.
+    pub turn_tls_port: i64,
     pub turn_secret: String,
     pub turn_credential_ttl: Duration,
     pub stun_urls: Vec<String>,
+    /// https:// URL of the media server for large group calls (server-sfu/); empty: group
+    /// calls stay peer to peer (mesh). Tokens for it are signed with `sfu_secret`.
+    pub sfu_url: String,
+    pub sfu_secret: String,
+    /// Large group calls through the media server are offered (the default of the admin
+    /// setting `calls_large_enabled`, settings.rs). Off unless turned on, here or by an admin.
+    pub calls_large_enabled: bool,
 
     /// e.g. "X-Forwarded-For" or "X-Real-IP"; empty = use the peer address.
     pub trusted_proxy_header: String,
@@ -85,6 +107,12 @@ pub struct Config {
     /// CSV of address ranges and countries (geoip.rs) for the per-country totals of the
     /// admin statistics; empty = no country statistics.
     pub geoip_db: String,
+    /// CSV of address ranges and their network operators (geoip.rs `Asn`), for the reports
+    /// of bad calls (api/calls.rs); empty = reports name no operator. One range per line:
+    /// `first,last,asn,name` (`first`/`last` IPv4 or IPv6 addresses, `asn` the AS number with
+    /// or without "AS", `name` the organisation, quoted when it contains commas), the layout
+    /// of the free DB-IP "IP to ASN Lite" CSV (CC BY 4.0). A header line is skipped.
+    pub geoip_asn_db: String,
     /// HTTP connections served at once (upgraded WebSockets not included); further
     /// connections wait in the listen backlog until one closes.
     pub max_connections: i64,
@@ -94,7 +122,20 @@ pub struct Config {
 
     /// Ed25519 public keys allowed to call the admin API (CHATAPP_ADMIN_PUBLIC_KEYS); empty
     /// disables it (docs/ADMIN-API.md).
+    /// What the keys that apps pin at first contact are derived from (`pinned_secret`), when not
+    /// from `server_secret`.
+    pub sealed_sender_secret: String,
+    pub zkgroup_secret: String,
+    pub kt_secret: String,
     pub admin_public_keys: Vec<[u8; 32]>,
+    /// The addresses this server is reached at, as origins (CHATAPP_PUBLIC_ORIGIN, comma-separated,
+    /// e.g. "https://chat.example.com"): an admin request signed for one server is not accepted
+    /// by another (admin/auth.rs). Never taken from the request itself, whose Host header is the
+    /// sender's choice. Empty: only signatures that name no server are accepted.
+    pub public_origins: Vec<String>,
+    /// Refuse the admin signatures that name no server (CHATAPP_ADMIN_REQUIRE_ORIGIN), once every
+    /// admin app in use names it.
+    pub admin_require_origin: bool,
     /// JSON file `{"last_at": ms, "size_bytes": n}` written by the backup script; shown in the
     /// admin overview.
     pub backup_status_file: String,
@@ -145,9 +186,12 @@ impl Default for Config {
             attachment_max_bytes: 100 << 20,
             attachment_ttl_days: 30,
             attachment_daily_bytes: 2 << 30,
+            avatar_total_bytes: 256 << 20,
+            notice_media_max_mb: 200,
             message_ttl_days: 30,
             vault_quota_bytes: 1 << 30,
             inactive_device_days: 30,
+            login_replaces_idle_device_hours: 24,
             inactive_account_deletion: true,
             job_interval_seconds: 600,
             registration_pow_bits: 20,
@@ -164,18 +208,29 @@ impl Default for Config {
             apns_key_id: String::new(),
             apns_team_id: String::new(),
             apns_topic: "pm.dialog.chat.voip".into(),
+            apns_admin_topic: "pm.dialog.admin".into(),
             apns_sandbox: false,
             turn_urls: Vec::new(),
+            turn_tls_port: 0,
             turn_secret: String::new(),
             turn_credential_ttl: Duration::from_secs(3600),
+            sfu_url: String::new(),
+            sfu_secret: String::new(),
+            calls_large_enabled: false,
             stun_urls: Vec::new(),
             trusted_proxy_header: String::new(),
             trusted_proxies: Vec::new(),
             geoip_db: String::new(),
+            geoip_asn_db: String::new(),
             max_connections: 10_000,
             log_level: "info".into(),
             log_format: "text".into(),
+            sealed_sender_secret: String::new(),
+            zkgroup_secret: String::new(),
+            kt_secret: String::new(),
             admin_public_keys: Vec::new(),
+            public_origins: Vec::new(),
+            admin_require_origin: false,
             backup_status_file: String::new(),
             tiles_upstream: "https://tile.openstreetmap.org/{z}/{x}/{y}.png".into(),
             tiles_cache_dir: "data/tiles".into(),
@@ -187,6 +242,23 @@ impl Default for Config {
             tiles_per_ip_per_minute: 600,
             tiles_upstream_per_minute: 300,
             web_origins: Vec::new(),
+        }
+    }
+}
+
+/// CHATAPP_SERVER_SECRET in .env.example.
+const PLACEHOLDER_SECRET: &str = "change-me-to-a-long-random-string-of-at-least-32-chars";
+
+impl Config {
+    /// The secret one kind of pinned key is derived from: its own when set, else the server's.
+    /// The apps keep these public keys from their first contact and refuse others, so on a server
+    /// with users an own secret must begin as a copy of the server secret of that time. It then
+    /// lets CHATAPP_SERVER_SECRET change without them.
+    pub fn pinned_secret<'a>(&'a self, own: &'a str) -> &'a str {
+        if own.is_empty() {
+            &self.server_secret
+        } else {
+            own
         }
     }
 }
@@ -276,6 +348,14 @@ impl Config {
             1 << 20,
             1i64 << 50
         );
+        integer!(
+            "CHATAPP_AVATAR_TOTAL_BYTES",
+            c.avatar_total_bytes,
+            crate::api::attachments::MAX_AVATAR_BYTES,
+            1i64 << 50
+        );
+        // The apps refuse more than 1 GiB whatever is signed (chat-core engine/operator.rs).
+        integer!("CHATAPP_NOTICE_MEDIA_MAX_MB", c.notice_media_max_mb, 1, 1024);
         integer!("CHATAPP_MESSAGE_TTL_DAYS", c.message_ttl_days, 1, 36_500);
         integer!(
             "CHATAPP_VAULT_QUOTA_BYTES",
@@ -288,6 +368,12 @@ impl Config {
             c.inactive_device_days,
             0,
             36_500
+        );
+        integer!(
+            "CHATAPP_LOGIN_REPLACES_IDLE_DEVICE_HOURS",
+            c.login_replaces_idle_device_hours,
+            0,
+            8760
         );
         boolean!("CHATAPP_INACTIVE_ACCOUNT_DELETION", c.inactive_account_deletion);
         integer!("CHATAPP_JOB_INTERVAL_SECONDS", c.job_interval_seconds, 1, 86_400);
@@ -315,6 +401,7 @@ impl Config {
         string!("CHATAPP_APNS_KEY_ID", c.apns_key_id);
         string!("CHATAPP_APNS_TEAM_ID", c.apns_team_id);
         string!("CHATAPP_APNS_TOPIC", c.apns_topic);
+        string!("CHATAPP_APNS_ADMIN_TOPIC", c.apns_admin_topic);
         boolean!("CHATAPP_APNS_SANDBOX", c.apns_sandbox);
         string!("CHATAPP_TRUSTED_PROXY_HEADER", c.trusted_proxy_header);
         if let Some(v) = get("CHATAPP_TRUSTED_PROXIES") {
@@ -326,6 +413,7 @@ impl Config {
             }
         }
         string!("CHATAPP_GEOIP_DB", c.geoip_db);
+        string!("CHATAPP_GEOIP_ASN_DB", c.geoip_asn_db);
         integer!("CHATAPP_MAX_CONNECTIONS", c.max_connections, 16, 1_000_000);
         if let Some(v) = lookup("CHATAPP_TURN_URLS") {
             c.turn_urls = split_list(&v);
@@ -333,16 +421,32 @@ impl Config {
         if let Some(v) = lookup("CHATAPP_STUN_URLS") {
             c.stun_urls = split_list(&v);
         }
+        integer!("CHATAPP_TURN_TLS_PORT", c.turn_tls_port, 0, 65_535);
         string!("CHATAPP_TURN_SECRET", c.turn_secret);
         let mut ttl = c.turn_credential_ttl.as_secs() as i64;
         integer!("CHATAPP_TURN_TTL_SECONDS", ttl, 60, 7 * 86_400);
         c.turn_credential_ttl = Duration::from_secs(ttl as u64);
+        string!("CHATAPP_SFU_URL", c.sfu_url);
+        string!("CHATAPP_SFU_SECRET", c.sfu_secret);
+        boolean!("CHATAPP_CALLS_LARGE_ENABLED", c.calls_large_enabled);
         string!("CHATAPP_LOG_FORMAT", c.log_format);
         if let Some(v) = get("CHATAPP_ADMIN_PUBLIC_KEYS") {
             match crate::admin::auth::parse_keys(&v) {
                 Ok(k) => c.admin_public_keys = k,
                 Err(e) => errs.push(format!("CHATAPP_ADMIN_PUBLIC_KEYS: {e}")),
             }
+        }
+        if let Some(v) = get("CHATAPP_PUBLIC_ORIGIN") {
+            for o in split_list(&v) {
+                match crate::api::cors::parse_origin(&o) {
+                    Some(o) => c.public_origins.push(o),
+                    None => errs.push(format!("CHATAPP_PUBLIC_ORIGIN: {o:?} is not an origin (scheme://host[:port])")),
+                }
+            }
+        }
+        boolean!("CHATAPP_ADMIN_REQUIRE_ORIGIN", c.admin_require_origin);
+        if c.admin_require_origin && c.public_origins.is_empty() {
+            errs.push("CHATAPP_ADMIN_REQUIRE_ORIGIN needs CHATAPP_PUBLIC_ORIGIN".into());
         }
         string!("CHATAPP_BACKUP_STATUS_FILE", c.backup_status_file);
         // Set and empty: map tiles off (unset keeps the default upstream).
@@ -393,6 +497,24 @@ impl Config {
                 "CHATAPP_SERVER_SECRET is required and must be at least 32 characters".into(),
             );
         }
+        if c.server_secret.trim() == PLACEHOLDER_SECRET {
+            errs.push("CHATAPP_SERVER_SECRET is still the example value of .env.example, which everyone knows: generate one with `openssl rand -base64 48`".into());
+        }
+        for (name, field) in [
+            ("CHATAPP_SEALED_SENDER_SECRET", &mut c.sealed_sender_secret),
+            ("CHATAPP_ZKGROUP_SECRET", &mut c.zkgroup_secret),
+            ("CHATAPP_KT_SECRET", &mut c.kt_secret),
+        ] {
+            // As given, like CHATAPP_SERVER_SECRET: the same text must give the same keys.
+            match lookup(name) {
+                None => {}
+                Some(v) if v.trim().is_empty() => {}
+                Some(v) if v.len() < 32 || v.trim() == PLACEHOLDER_SECRET => {
+                    errs.push(format!("{name} must be at least 32 characters, and not the example value"));
+                }
+                Some(v) => *field = v,
+            }
+        }
         if c.minio_access_key.is_empty() || c.minio_secret_key.is_empty() {
             errs.push("CHATAPP_MINIO_ACCESS_KEY and CHATAPP_MINIO_SECRET_KEY are required".into());
         }
@@ -421,6 +543,14 @@ impl Config {
         for u in &c.stun_urls {
             if !u.starts_with("stun:") && !u.starts_with("stuns:") {
                 errs.push(format!("CHATAPP_STUN_URLS: {u:?} is not a stun: URL"));
+            }
+        }
+        if !c.sfu_url.is_empty() {
+            if !valid_sfu_url(&c.sfu_url) {
+                errs.push(format!("CHATAPP_SFU_URL: {:?} must be an https:// URL", c.sfu_url));
+            }
+            if c.sfu_secret.len() < 32 {
+                errs.push("CHATAPP_SFU_SECRET (at least 32 characters) is required with CHATAPP_SFU_URL".into());
             }
         }
         if !c.turn_urls.is_empty() && c.turn_secret.len() < 16 {
@@ -453,6 +583,11 @@ impl Config {
                     "CHATAPP_APNS_TOPIC: {:?} must be the bundle id followed by \".voip\"",
                     c.apns_topic
                 ));
+            }
+            let topic = &c.apns_admin_topic;
+            let bundle_id = !topic.is_empty() && topic.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if !bundle_id || topic.ends_with(".voip") {
+                errs.push(format!("CHATAPP_APNS_ADMIN_TOPIC: {topic:?} must be the bundle id of the admin app"));
             }
         }
         if c.log_format != "text" && c.log_format != "json" {
@@ -502,6 +637,23 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// The media server's address as the apps get it: https, or plain http on this machine only
+/// (development). The host is compared as a host: `http://localhost.example.com` is not
+/// this machine.
+fn valid_sfu_url(u: &str) -> bool {
+    let Ok(url) = url::Url::parse(u) else { return false };
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(d))) => d == "localhost",
+        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
+        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +681,7 @@ mod tests {
         assert_eq!(c.max_devices, 3);
         assert_eq!(c.max_group_members, 256);
         assert_eq!(c.inactive_device_days, 30);
+        assert_eq!(c.login_replaces_idle_device_hours, 24);
         assert_eq!(c.registration_pow_bits, 20);
         assert!(Config::load(env(&[("CHATAPP_MAX_DEVICES", "500")])).is_err());
         assert_eq!(c.tiles_upstream, "https://tile.openstreetmap.org/{z}/{x}/{y}.png");
@@ -622,6 +775,7 @@ mod tests {
         let c = Config::load(env(&base)).unwrap();
         assert!(c.apns_key_file.is_empty());
         assert_eq!(c.apns_topic, "pm.dialog.chat.voip");
+        assert_eq!(c.apns_admin_topic, "pm.dialog.admin");
         assert!(!c.apns_sandbox);
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut v = base.to_vec();
@@ -651,5 +805,79 @@ mod tests {
         ])
         .unwrap();
         assert!(c.apns_sandbox);
+        for (topic, good) in [("org.example.admin", true), ("pm.dialog.admin.voip", false), ("two words", false)] {
+            let c = with(&[
+                ("CHATAPP_APNS_KEY_FILE", "/k.p8"),
+                ("CHATAPP_APNS_KEY_ID", "ABC123DEFG"),
+                ("CHATAPP_APNS_TEAM_ID", "ABCDE12345"),
+                ("CHATAPP_APNS_ADMIN_TOPIC", topic),
+            ]);
+            assert_eq!(c.is_ok(), good, "{topic}");
+        }
+    }
+
+    #[test]
+    fn sfu_url_is_https_or_this_machine() {
+        for ok in ["https://sfu.chat.example.com", "https://sfu.example.com:8443", "http://localhost:8091", "http://localhost", "http://127.0.0.1:8091", "http://[::1]:8091"] {
+            assert!(valid_sfu_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://sfu.example.com",
+            "http://localhost.example.com",
+            "http://localhost.example.com:8091",
+            "http://127.0.0.1.example.com",
+            "http://localhost@example.com",
+            "http://example.com/http://localhost",
+            "https://user:pass@sfu.example.com",
+            "https://sfu.example.com/?x=1",
+            "ws://localhost:8091",
+            "localhost:8091",
+            "https://",
+            "",
+        ] {
+            assert!(!valid_sfu_url(bad), "{bad}");
+        }
+        let base = [
+            ("CHATAPP_MYSQL_DSN", "u:p@tcp(h:3306)/db"),
+            ("CHATAPP_SERVER_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("CHATAPP_MINIO_ACCESS_KEY", "a"),
+            ("CHATAPP_MINIO_SECRET_KEY", "b"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| Config::load(env(&[&base[..], extra].concat()));
+        assert!(with(&[]).is_ok());
+        assert!(with(&[("CHATAPP_SFU_URL", "https://sfu.example.com"), ("CHATAPP_SFU_SECRET", "0123456789abcdef0123456789abcdef")]).is_ok());
+        assert!(with(&[("CHATAPP_SFU_URL", "http://localhost.example.com"), ("CHATAPP_SFU_SECRET", "0123456789abcdef0123456789abcdef")]).is_err());
+        assert!(with(&[("CHATAPP_SFU_URL", "https://sfu.example.com"), ("CHATAPP_SFU_SECRET", "short")]).is_err());
+    }
+
+    #[test]
+    fn server_secrets() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut env: Vec<(&str, &str)> = vec![
+                ("CHATAPP_MYSQL_DSN", "a"),
+                ("CHATAPP_SERVER_SECRET", "0123456789abcdef0123456789abcdef"),
+                ("CHATAPP_MINIO_ACCESS_KEY", "a"),
+                ("CHATAPP_MINIO_SECRET_KEY", "b"),
+            ];
+            env.retain(|(k, _)| !extra.iter().any(|(e, _)| e == k));
+            env.extend(extra);
+            Config::load(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+        };
+        assert!(with(&[("CHATAPP_SERVER_SECRET", PLACEHOLDER_SECRET)]).unwrap_err().contains("example value"));
+        // Without secrets of their own, the pinned keys come from the server secret as always.
+        let c = with(&[("CHATAPP_KT_SECRET", "")]).unwrap();
+        for own in [&c.sealed_sender_secret, &c.zkgroup_secret, &c.kt_secret] {
+            assert_eq!(c.pinned_secret(own), c.server_secret);
+        }
+        let own = "fedcba9876543210fedcba9876543210";
+        let c = with(&[("CHATAPP_KT_SECRET", own)]).unwrap();
+        assert_eq!(c.pinned_secret(&c.kt_secret), own);
+        assert_eq!(c.pinned_secret(&c.zkgroup_secret), c.server_secret);
+        assert!(with(&[("CHATAPP_ZKGROUP_SECRET", "short")]).is_err());
+
+        let c = with(&[("CHATAPP_PUBLIC_ORIGIN", "https://Chat.example.com/, https://old.example.com:443")]).unwrap();
+        assert_eq!(c.public_origins, ["https://chat.example.com", "https://old.example.com"]);
+        assert!(with(&[("CHATAPP_PUBLIC_ORIGIN", "chat.example.com")]).is_err());
+        assert!(with(&[("CHATAPP_ADMIN_REQUIRE_ORIGIN", "true")]).is_err(), "needs the origin");
     }
 }

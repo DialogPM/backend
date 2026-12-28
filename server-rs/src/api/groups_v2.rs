@@ -14,7 +14,7 @@
 //! on ciphertexts. The server therefore never learns which account is in which group (except
 //! through message routing: group sends still name their recipients, until stage 4).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 
@@ -28,12 +28,13 @@ use zkgroup::auth::AnyAuthCredentialPresentation;
 use zkgroup::groups::{GroupPublicParams, UuidCiphertext};
 use zkgroup::Timestamp;
 
-use super::messages::{deliver, insert_envelopes, validate_content, validate_timestamp, Envelope, ENVELOPE_SENDER_KEY};
+use super::messages::{deliver_wake, insert_envelopes, validate_content, validate_timestamp, Envelope, ENVELOPE_SENDER_KEY};
 use super::{query_int, reply};
 use crate::auth::Principal;
 use crate::db::{is_duplicate_key, is_foreign_key_violation, placeholders, RowExt};
-use crate::error::{bad_request, conflict, forbidden, gone, not_found, too_large, unauthorized, ApiError, ApiResult};
+use crate::error::{bad_request, conflict, forbidden, gone, not_found, rate_limited, too_large, unauthorized, ApiError, ApiResult};
 use crate::ids;
+use crate::ratelimit::Rule;
 use crate::state::AppState;
 use crate::validate::{b64, parse_json, MAX_DEVICE_ID, MAX_JSON_BODY};
 use crate::zk::ZkParams;
@@ -750,6 +751,50 @@ where
         .collect())
 }
 
+/// Those of `accounts` the server can see `account` deals with: the account itself, members of a
+/// v1 group with it, and accounts whose messages wait in its queue. The members of a v2 group
+/// are otherwise strangers here: the server does not know the group.
+async fn related(db: &sqlx::MySqlPool, account: &str, accounts: &[String]) -> Result<BTreeSet<String>, sqlx::Error> {
+    let mut out: BTreeSet<String> = accounts.iter().filter(|a| *a == account).cloned().collect();
+    if accounts.is_empty() {
+        return Ok(out);
+    }
+    let marks = placeholders(accounts.len());
+    // nosemgrep: dialog-sql-built-with-format -- only placeholders, values are bound
+    let shared = format!(
+        "SELECT DISTINCT o.account_id AS id FROM group_members me JOIN group_members o ON o.group_id = me.group_id \
+         WHERE me.account_id = ? AND o.account_id IN ({marks})"
+    );
+    // nosemgrep: dialog-sql-built-with-format -- only placeholders, values are bound
+    let wrote = format!("SELECT DISTINCT source_account AS id FROM envelopes WHERE account_id = ? AND source_account IN ({marks})");
+    for sql in [shared, wrote] {
+        let mut q = sqlx::query(&sql).bind(account);
+        for a in accounts {
+            q = q.bind(a);
+        }
+        out.extend(q.fetch_all(db).await?.iter().map(|r| r.string("id")));
+    }
+    Ok(out)
+}
+
+/// Charges a sender for the strangers among its recipients: each of them once a day, however many
+/// messages follow, so that a group's conversation costs its members once and a fan-out to ever
+/// more accounts runs out. Nothing is charged when it is refused. In memory only, like the other
+/// limits per pair of accounts.
+fn charge_strangers(limiter: &crate::ratelimit::Limiter, rule: Rule, sender: &str, strangers: &[&String]) -> Result<(), std::time::Duration> {
+    if rule.disabled() {
+        return Ok(());
+    }
+    let once = Rule::new(1, rule.window);
+    let key = |a: &str| format!("groupv2-stranger:{sender}:{a}");
+    let new: Vec<String> = strangers.iter().map(|a| key(a)).filter(|k| limiter.exhausted(k, once).is_none()).collect();
+    limiter.allow_n(&format!("groupv2-strangers:acct:{sender}"), rule, new.len() as u32)?;
+    for k in new {
+        let _ = limiter.allow(&k, once);
+    }
+    Ok(())
+}
+
 /// POST /v2/groups/devices: the devices of the given accounts (the members a client decrypted).
 pub async fn devices(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
     // Up to max_group_members accounts per lookup, of any accounts: bound the enumeration.
@@ -784,6 +829,11 @@ struct SendRequest {
     #[serde(with = "b64")]
     content: Vec<u8>,
     recipients: Vec<Recipient>,
+    /// Set by the sender's client on a message sent without sound: the push for it, if any,
+    /// makes none. Not stored and not passed on in the envelope (the recipient's app reads it in
+    /// the encrypted content).
+    #[serde(default)]
+    quiet: bool,
 }
 
 /// Rate limit key of the envelope budget of group sends (v1 and v2 share it).
@@ -821,7 +871,8 @@ pub async fn send(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
         return Err(bad_request("too many recipients"));
     }
     // Until stage 4 the server cannot tell that the sender and the recipients share a group:
-    // any account could fan out to any 256 accounts. Budget the envelopes per sender.
+    // any account could fan out to any 256 accounts. Budget the envelopes per sender, and below
+    // the accounts it has no visible relation with.
     st.rate_limit_n(&group_send_key(&p.account), st.limits.group_send_account, given.len().min(u32::MAX as usize) as u32)?;
     // Online sends are charged like stored ones: they still reach every recipient's socket.
     let bytes = (req.content.len() as u64 * given.len() as u64).min(u32::MAX as u64) as u32;
@@ -836,6 +887,12 @@ pub async fn send(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
     if v1_groups > 0 {
         return Err(forbidden("group_id belongs to a group that uses /v1/groups/{id}/messages"));
     }
+    let known = related(&st.db, &p.account, &accounts).await?;
+    let strangers: Vec<&String> = accounts.iter().filter(|a| !known.contains(*a)).collect();
+    charge_strangers(&st.limiter, st.limits.group_strangers_account, &p.account, &strangers).map_err(|wait| {
+        crate::metrics::rate_limited("groupv2-strangers");
+        rate_limited(wait)
+    })?;
     let server_ts = crate::now_millis();
     let mut attempt = 0;
     let envs = loop {
@@ -848,7 +905,9 @@ pub async fn send(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
         let missing: Vec<&(String, i64)> = current.keys().filter(|k| !given.contains_key(*k)).collect();
         let extra: Vec<&(String, i64)> = given.keys().filter(|k| !current.contains_key(*k)).collect();
         if !missing.is_empty() || !extra.is_empty() {
-            return Err(conflict("recipient list mismatch").with("missing", refs_json(&missing)).with("extra", refs_json(&extra)));
+            // The devices of strangers are not named: the apps ask for the list again on any 409.
+            let of_known = |refs: Vec<&(String, i64)>| refs_json(&refs.into_iter().filter(|(a, _)| known.contains(a)).collect::<Vec<_>>());
+            return Err(conflict("recipient list mismatch").with("missing", of_known(missing)).with("extra", of_known(extra)));
         }
         let stale: Vec<&(String, i64)> = given.iter().filter(|(k, reg)| **reg != 0 && **reg != current[*k]).map(|(k, _)| k).collect();
         if !stale.is_empty() {
@@ -887,7 +946,7 @@ pub async fn send(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
         break envs;
     };
     crate::metrics::group_send(envs.len());
-    deliver(&st, &envs, req.online);
+    deliver_wake(&st, &envs, req.online, Some(&crate::push::Wake::message(req.quiet)));
     Ok(reply(StatusCode::OK, json!({ "server_timestamp": server_ts })))
 }
 
@@ -899,6 +958,27 @@ mod tests {
     use zkgroup::{ServerPublicParams, SECONDS_PER_DAY};
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn strangers_are_charged_once_a_day() {
+        let l = crate::ratelimit::Limiter::new();
+        let rule = Rule::new(300, std::time::Duration::from_secs(86_400));
+        let group: Vec<String> = (0..256).map(|i| format!("m{i}")).collect();
+        let group: Vec<&String> = group.iter().collect();
+        // A conversation in a large group goes on.
+        for _ in 0..100 {
+            assert!(charge_strangers(&l, rule, "a", &group).is_ok());
+        }
+        let others: Vec<String> = (0..50).map(|i| format!("x{i}")).collect();
+        let others: Vec<&String> = others.iter().collect();
+        assert!(charge_strangers(&l, rule, "a", &others).is_err());
+        // The refusal did not make them known.
+        assert!(charge_strangers(&l, rule, "a", &others).is_err());
+        assert!(charge_strangers(&l, rule, "a", &others[..40]).is_ok());
+        assert!(charge_strangers(&l, rule, "a", &group).is_ok());
+        assert!(charge_strangers(&l, rule, "b", &others).is_ok(), "another sender");
+        assert!(charge_strangers(&l, Rule::default(), "a", &others).is_ok(), "limits off");
+    }
 
     fn rnd() -> [u8; 32] {
         use rand::RngCore;

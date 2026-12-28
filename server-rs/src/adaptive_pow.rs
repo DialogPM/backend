@@ -93,6 +93,9 @@ pub async fn run(st: AppState) {
         let since = now - CHANGED_AT.load(Ordering::Relaxed);
         let next = next_extra(extra.min(room), count, s.pow_adaptive_threshold, room, since);
         if next != extra {
+            if next > extra {
+                crate::metrics::inc(&crate::metrics::ABUSE_SIGNALS);
+            }
             EXTRA_BITS.store(next, Ordering::Relaxed);
             CHANGED_AT.store(now, Ordering::Relaxed);
             tracing::warn!(

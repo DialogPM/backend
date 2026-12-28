@@ -246,15 +246,26 @@ pub(crate) fn message_body(token: &str, tag: &str, wake: &Wake, now_secs: u64) -
         data.insert("p".into(), json!(tag));
     }
     match wake {
-        Wake::Message => {
+        Wake::Message | Wake::QuietMessage => {
+            let quiet = *wake == Wake::QuietMessage;
             data.insert("type".into(), json!("new_message"));
+            let mut aps = json!({"alert": {"loc-key": "NEW_MESSAGE"}, "sound": "default", "mutable-content": 1, "thread-id": "chatapp"});
+            if quiet {
+                // Android: the app shows the notification and makes no sound (older versions
+                // ignore the field). iOS: the system shows an alert without a sound.
+                data.insert("quiet".into(), json!("1"));
+                aps.as_object_mut().map(|a| a.remove("sound"));
+            }
+            // While the phone is offline a push replaces a waiting one with the same key: a
+            // quiet one must not replace one with sound.
+            let collapse = if quiet { "new_message_quiet" } else { "new_message" };
             json!({"message": {
                 "token": token,
                 "data": data,
-                "android": {"priority": "HIGH", "collapse_key": "new_message", "ttl": "86400s"},
+                "android": {"priority": "HIGH", "collapse_key": collapse, "ttl": "86400s"},
                 "apns": {
                     "headers": {"apns-priority": "10", "apns-collapse-id": "new_message", "apns-push-type": "alert"},
-                    "payload": {"aps": {"alert": {"loc-key": "NEW_MESSAGE"}, "sound": "default", "mutable-content": 1, "thread-id": "chatapp"}}
+                    "payload": {"aps": aps}
                 }
             }})
         }
@@ -336,7 +347,16 @@ mod tests {
         assert_eq!(m["message"]["android"]["priority"], "HIGH");
         assert_eq!(m["message"]["android"]["collapse_key"], "new_message");
         assert_eq!(m["message"]["apns"]["payload"]["aps"]["alert"], json!({"loc-key": "NEW_MESSAGE"}));
+        assert_eq!(m["message"]["apns"]["payload"]["aps"]["sound"], "default");
         assert!(m["message"].get("notification").is_none());
+        // A message sent without sound: the same push but for the sound.
+        let q = message_body("tok", "tag1", &Wake::QuietMessage, 1000);
+        assert_eq!(q["message"]["data"], json!({"type": "new_message", "p": "tag1", "quiet": "1"}));
+        assert_eq!(q["message"]["android"]["priority"], "HIGH");
+        assert_eq!(q["message"]["android"]["collapse_key"], "new_message_quiet");
+        assert_eq!(q["message"]["apns"]["headers"], m["message"]["apns"]["headers"]);
+        assert_eq!(q["message"]["apns"]["payload"]["aps"]["alert"], json!({"loc-key": "NEW_MESSAGE"}));
+        assert!(q["message"]["apns"]["payload"]["aps"].get("sound").is_none());
         let c = message_body("tok", "", &Wake::Call { call_id: "c-1".into() }, 1000);
         assert_eq!(c["message"]["data"], json!({"type": "call", "call_id": "c-1"}));
         assert_eq!(c["message"]["android"]["ttl"], "60s");

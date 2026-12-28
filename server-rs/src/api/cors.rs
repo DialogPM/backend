@@ -17,10 +17,10 @@ use axum::response::{IntoResponse, Response};
 use crate::state::AppState;
 
 /// Headers the web client sends besides the CORS-safelisted ones.
-const ALLOW_HEADERS: &str = "authorization, content-type, unidentified-access-key, group-auth";
+const ALLOW_HEADERS: &str = "authorization, content-type, unidentified-access-key, group-auth, range";
 const ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE";
 /// Headers the client reads from responses besides the safelisted ones.
-const EXPOSE_HEADERS: &str = "retry-after";
+const EXPOSE_HEADERS: &str = "retry-after, etag, content-range";
 
 /// `https://web.example.org` (scheme, host, optional port; no path): the canonical form, or
 /// None. Browsers send origins in this form.

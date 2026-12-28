@@ -48,6 +48,8 @@ rust-s3 = { version = "0.39", default-features = false, features = ["tokio-rustl
 jsonwebtoken = "9"
 tempfile = "3"
 thiserror = "2"
+# The push gateway tells its operator by e-mail about a request for a key (pushgw/panel.rs).
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls-tls"] }
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.103.1" }
 libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.103.1" }
 zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.103.1" }

@@ -1,20 +1,26 @@
 //! Periodic background maintenance (expiry of envelopes, codes, challenges, attachments,
 //! inactive devices, inactive accounts).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
-use crate::api::attachments::{ATTACHMENT_UPLOADED, KIND_MESSAGE};
+use crate::api::attachments::{ATTACHMENT_UPLOADED, KIND_AVATAR, KIND_MESSAGE, SUPERSEDED_AVATAR_KEEP_MS};
 use crate::db::RowExt;
 use crate::state::AppState;
 
 /// Attachments never (successfully) uploaded are removed after this.
 pub const STALE_UPLOAD_AGE_MS: i64 = 24 * 3600 * 1000;
+/// The video of a notice is uploaded right before the notice: one nobody attached within this
+/// time is removed.
+const STALE_NOTICE_MEDIA_MS: i64 = 3600 * 1000;
 const CLEANUP_BATCH: i64 = 5000;
 const DAY_MS: i64 = 86_400_000;
 /// Inactive accounts deleted per run at most (each one is a transaction of its own).
 const INACTIVE_ACCOUNT_BATCH: i64 = 200;
+/// Replaced avatars removed per run at most.
+const SUPERSEDED_AVATAR_BATCH: i64 = 500;
 
 pub async fn run(st: AppState, interval: Duration) {
     let mut t = tokio::time::interval(interval);
@@ -139,6 +145,20 @@ pub async fn run_once(st: &AppState) {
         warn!(error = %e, "prune device revocations failed");
     }
 
+    // Reports of bad calls: 90 days, and the newest REPORT_MAX_ROWS at most.
+    match purge_call_reports(st, now).await {
+        Ok(n) if n > 0 => debug!(count = n, "pruned call reports"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "prune call reports failed"),
+    }
+
+    // Comments and messages sent with abuse reports: a limited time, then only the row stays.
+    match purge_report_details(st, now).await {
+        Ok(n) if n > 0 => debug!(count = n, "cleared abuse report details"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "clear abuse report details failed"),
+    }
+
     // Accounts banned with the admin CLI (another process): close their open WebSockets.
     // Their tokens no longer authenticate, so they cannot reconnect.
     match sqlx::query!("SELECT id AS `id: String` FROM accounts WHERE banned_at >= ?", now - DAY_MS)
@@ -157,6 +177,13 @@ pub async fn run_once(st: &AppState) {
             }
         }
         Err(e) => warn!(error = %e, "close banned sockets failed"),
+    }
+
+    // Files of operator notices that were deleted, and uploads no notice took.
+    match purge_notice_media(st, now).await {
+        Ok(n) if n > 0 => info!(count = n, "removed files of operator notices"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "remove files of operator notices failed"),
     }
 
     // Message attachments past their TTL, and uploads that never completed.
@@ -182,9 +209,82 @@ pub async fn run_once(st: &AppState) {
         warn!(error = %e, "expire stale uploads failed");
         0
     });
+    // Pieces of uploads that are complete, given up or gone (after the rows above went).
+    match crate::api::attachment_uploads::sweep_pieces(st, now, CLEANUP_BATCH).await {
+        Ok(n) if n > 0 => info!(count = n, "removed pieces of attachments"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "remove pieces of attachments failed"),
+    }
+    match purge_superseded_avatars(st, now).await {
+        Ok(n) if n > 0 => info!(count = n, "removed replaced avatars"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "remove replaced avatars failed"),
+    }
     if expired + stale > 0 {
         info!(expired, stale_uploads = stale, "expired attachments");
     }
+}
+
+/// Removes the avatars whose owner replaced them more than SUPERSEDED_AVATAR_KEEP_MS ago
+/// (api/attachments.rs `avatar_replaced`), except those a profile or a group names again. Only
+/// avatars in `superseded_avatars` are considered: that nothing the server sees names an avatar
+/// does not mean it is unused, since those of private groups are named inside encrypted data.
+async fn purge_superseded_avatars(st: &AppState, now: i64) -> Result<usize, sqlx::Error> {
+    let cutoff = now - SUPERSEDED_AVATAR_KEEP_MS;
+    let ids: Vec<String> = sqlx::query("SELECT id FROM superseded_avatars WHERE superseded_at < ? ORDER BY superseded_at LIMIT ?")
+        .bind(cutoff)
+        .bind(SUPERSEDED_AVATAR_BATCH)
+        .fetch_all(&st.db)
+        .await?
+        .iter()
+        .map(|r| r.string("id"))
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    // One read of the two tables for the whole batch: avatar_id has no index.
+    let marks = crate::db::placeholders(ids.len());
+    // nosemgrep: dialog-sql-built-with-format -- only placeholders are joined in
+    let sql = format!(
+        "SELECT avatar_id AS id FROM profiles WHERE avatar_id IN ({marks})
+         UNION SELECT avatar_id FROM chat_groups WHERE avatar_id IN ({marks})"
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids.iter().chain(ids.iter()) {
+        q = q.bind(id);
+    }
+    let used: HashSet<String> = q.fetch_all(&st.db).await?.iter().map(|r| r.string("id")).collect();
+    let mut n = 0;
+    for id in ids {
+        if used.contains(&id) {
+            sqlx::query("DELETE FROM superseded_avatars WHERE id = ?").bind(&id).execute(&st.db).await?;
+            continue;
+        }
+        // The note is locked while the object goes: an avatar its owner uses again since then
+        // has no note any more, and using it now waits.
+        let mut tx = st.db.begin().await?;
+        let noted = sqlx::query("SELECT id FROM superseded_avatars WHERE id = ? AND superseded_at < ? FOR UPDATE")
+            .bind(&id)
+            .bind(cutoff)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if noted.is_none() {
+            continue;
+        }
+        if let Err(e) = st.store.delete(&id).await {
+            // Kept, so the object is retried on the next run.
+            warn!(attachment = %id, error = %e, "delete replaced avatar failed");
+            continue;
+        }
+        sqlx::query("DELETE FROM attachments WHERE id = ? AND kind = ?")
+            .bind(&id)
+            .bind(KIND_AVATAR)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Unlinks devices not seen since `cutoff`, except the most recently active device of each
@@ -273,7 +373,75 @@ async fn delete_inactive_accounts(st: &AppState, now: i64) -> Result<usize, sqlx
     Ok(n)
 }
 
-/// Runs a "DELETE ... WHERE x < ? LIMIT ?" until it affects fewer rows than the batch.
+/// Deletes the reports of bad calls older than REPORT_KEEP_MS, then the oldest beyond
+/// REPORT_MAX_ROWS (api/calls.rs).
+async fn purge_call_reports(st: &AppState, now: i64) -> Result<u64, sqlx::Error> {
+    use crate::api::calls::{REPORT_KEEP_MS, REPORT_MAX_ROWS};
+    let mut n = delete_batched(st, "DELETE FROM call_reports WHERE created_at < ? LIMIT ?", now - REPORT_KEEP_MS).await?;
+    let rows: i64 = sqlx::query("SELECT COUNT(*) AS v FROM call_reports").fetch_one(&st.db).await?.i64("v");
+    if let Some(over) = reports_over_cap(rows, REPORT_MAX_ROWS) {
+        n += sqlx::query("DELETE FROM call_reports ORDER BY created_at, id LIMIT ?")
+            .bind(over)
+            .execute(&st.db)
+            .await?
+            .rows_affected();
+    }
+    Ok(n)
+}
+
+/// Clears the comment and the messages of abuse reports resolved, or last made, long enough ago
+/// (api/security.rs). The rows stay.
+async fn purge_report_details(st: &AppState, now: i64) -> Result<u64, sqlx::Error> {
+    use crate::api::security::{REPORT_DETAILS_KEEP_MS, REPORT_DETAILS_RESOLVED_KEEP_MS};
+    let resolved = delete_batched(
+        st,
+        "UPDATE spam_reports SET messages = NULL, comment = NULL
+         WHERE resolved_at < ? AND (messages IS NOT NULL OR comment IS NOT NULL) LIMIT ?",
+        now - REPORT_DETAILS_RESOLVED_KEEP_MS,
+    )
+    .await?;
+    let old = delete_batched(
+        st,
+        "UPDATE spam_reports SET messages = NULL, comment = NULL
+         WHERE updated_at < ? AND (messages IS NOT NULL OR comment IS NOT NULL) LIMIT ?",
+        now - REPORT_DETAILS_KEEP_MS,
+    )
+    .await?;
+    Ok(resolved + old)
+}
+
+/// Removes the files of notices that no longer exist, those uploaded more than
+/// STALE_NOTICE_MEDIA_MS ago that no notice took (admin/operator.rs), and what is left of
+/// uploads that never ended (a large one over a slow line takes hours).
+async fn purge_notice_media(st: &AppState, now: i64) -> Result<usize, sqlx::Error> {
+    use crate::admin::operator::{remove_media, MEDIA_TAKEN, MEDIA_UPLOADING};
+    let rows = sqlx::query("SELECT id FROM operator_media WHERE notice_id IS NULL AND (state = ? OR created_at < IF(state = ?, ?, ?)) LIMIT ?")
+        .bind(MEDIA_TAKEN)
+        .bind(MEDIA_UPLOADING)
+        .bind(now - STALE_UPLOAD_AGE_MS)
+        .bind(now - STALE_NOTICE_MEDIA_MS)
+        .bind(CLEANUP_BATCH)
+        .fetch_all(&st.db)
+        .await?;
+    let mut n = 0;
+    for id in rows.iter().map(|r| r.string("id")) {
+        // Claimed first, unless a notice took it since the SELECT: from here on none can.
+        sqlx::query("UPDATE operator_media SET state = ? WHERE id = ? AND notice_id IS NULL").bind(MEDIA_TAKEN).bind(&id).execute(&st.db).await?;
+        let free = sqlx::query("SELECT id FROM operator_media WHERE id = ? AND notice_id IS NULL").bind(&id).fetch_optional(&st.db).await?;
+        if free.is_some() && remove_media(st, &id).await? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// How many rows to delete so that `rows` is at most `max` (None: nothing to delete).
+fn reports_over_cap(rows: i64, max: i64) -> Option<i64> {
+    (rows > max).then_some(rows - max)
+}
+
+/// Runs a "DELETE ... WHERE x < ? LIMIT ?" (or an UPDATE whose rows then no longer match) until
+/// it affects fewer rows than the batch.
 async fn delete_batched(st: &AppState, query: &str, arg: i64) -> Result<u64, sqlx::Error> {
     let mut total = 0;
     loop {
@@ -330,5 +498,18 @@ async fn expire_attachments(
         if (n as i64) < CLEANUP_BATCH || deleted == 0 {
             return Ok(total);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_reports_are_capped() {
+        assert_eq!(reports_over_cap(0, 5000), None);
+        assert_eq!(reports_over_cap(5000, 5000), None);
+        assert_eq!(reports_over_cap(5001, 5000), Some(1));
+        assert_eq!(reports_over_cap(12_000, 5000), Some(7000));
     }
 }

@@ -7,12 +7,18 @@
 //! challenge of this server) and gets the account number and the wrapped copy back; with the
 //! account secret it then recovers exactly as with the 24 words (POST /v1/auth/recover).
 //!
+//! The same passkey can instead add a device and leave everything else as it is (other
+//! devices, password, passkeys, recovery phrase): POST /v1/auth/passkey/device. That takes the
+//! assertion and also a signature with the recovery key, which only the opened copy gives.
+//!
 //! What is checked of an assertion: the challenge, the relying party, that the user was
 //! verified (biometrics or device PIN), and the signature. The origin in the client data is
 //! not checked: apps report their own (an app signature on Android, the domain on Apple
 //! systems), and the relying party id already ties the passkey to our domain.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Mutex;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
@@ -22,16 +28,18 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tracing::info;
 
+use super::accounts::{create_login_device, ed25519, login_replaced, ED25519_SIGNATURE_LEN};
 use super::{no_content, reply};
 use crate::auth::Principal;
 use crate::db::{is_duplicate_key, RowExt};
-use crate::error::{bad_request, conflict, not_found, unauthorized, ApiResult};
+use crate::error::{bad_request, conflict, internal_from, not_found, unauthorized, ApiError, ApiResult};
 use crate::state::AppState;
-use crate::validate::{b64, parse_json, require_range, MAX_JSON_BODY, MAX_WRAPPED_KEY_LEN};
+use crate::validate::{b64, parse_json, require_len, require_range, DeviceInfo, MAX_JSON_BODY, MAX_WRAPPED_KEY_LEN};
 
 /// Passkeys one account may have (one per ecosystem and a spare or two).
 const MAX_PASSKEYS: i64 = 5;
@@ -43,6 +51,9 @@ const MAX_AUTH_DATA_LEN: usize = 2048;
 /// DER ECDSA P-256 signatures are at most 72 bytes.
 const MAX_SIGNATURE_LEN: usize = 80;
 const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
+/// What the recovery key signs to add a device: this, the recovery challenge, the passkey's
+/// challenge. Another context than the recovery's, so neither signature stands for the other.
+const DEVICE_CONTEXT: &[u8] = b"chatapp-passkey-device-v1:";
 const PLATFORMS: [&str; 3] = ["ios", "android", "macos"];
 
 /// Authenticator data flags (WebAuthn §6.1).
@@ -266,6 +277,22 @@ fn challenge_valid(st: &AppState, challenge: &[u8], now: i64) -> bool {
     bool::from(make_challenge(st, expires_at).ct_eq(challenge)) && now <= expires_at && expires_at <= now + CHALLENGE_TTL_MS
 }
 
+/// Passkey challenges that already added a device, until they expire: adding a device is
+/// quiet, so one answer of the passkey adds at most one. In memory, like the link sessions
+/// (the server is a single instance; a restart forgets at most five minutes of them, and the
+/// recovery challenge asked for as well is single-use in the database).
+#[derive(Default)]
+pub struct UsedChallenges(Mutex<HashMap<Vec<u8>, i64>>);
+
+impl UsedChallenges {
+    /// Marks a valid challenge as used; false when it already was.
+    fn take(&self, challenge: &[u8], now: i64) -> bool {
+        let mut used = self.0.lock().unwrap();
+        used.retain(|_, expires_at| *expires_at >= now);
+        used.insert(challenge.to_vec(), now + CHALLENGE_TTL_MS).is_none()
+    }
+}
+
 fn credential_hash(id: &[u8]) -> Vec<u8> {
     Sha256::digest(id).to_vec()
 }
@@ -348,8 +375,10 @@ pub async fn add(State(st): State<AppState>, p: Principal, body: Body) -> ApiRes
 }
 
 /// DELETE /v1/account/passkeys/{id} (the credential id, base64url without padding).
-pub async fn remove(State(st): State<AppState>, p: Principal, Path(id): Path<String>) -> ApiResult {
+pub async fn remove(State(st): State<AppState>, p: Principal, Path(id): Path<String>, body: Body) -> ApiResult {
     let id = URL_SAFE_NO_PAD.decode(id.trim_end_matches('=')).map_err(|_| bad_request("invalid passkey id"))?;
+    let proof = super::fresh_auth::read_proof(body).await?;
+    super::fresh_auth::check(&st, &p.account, &proof.auth_key).await?;
     let res = sqlx::query("DELETE FROM account_passkeys WHERE credential_hash = ? AND account_id = ?")
         .bind(credential_hash(&id))
         .bind(&p.account)
@@ -383,31 +412,146 @@ struct AssertionRequest {
     signature: Vec<u8>,
 }
 
+impl AssertionRequest {
+    fn check_sizes(&self) -> Result<(), ApiError> {
+        require_range("challenge", &self.challenge, 32, 32)?;
+        require_range("credential_id", &self.credential_id, 1, MAX_CREDENTIAL_ID_LEN)?;
+        require_range("authenticator_data", &self.authenticator_data, 37, MAX_AUTH_DATA_LEN)?;
+        require_range("client_data_json", &self.client_data_json, 1, MAX_CLIENT_DATA_LEN)?;
+        require_range("signature", &self.signature, 1, MAX_SIGNATURE_LEN)
+    }
+
+    /// The assertion answers `challenge` with the passkey `public_key` belongs to.
+    fn signed_by(&self, st: &AppState, public_key: &[u8]) -> bool {
+        verify_assertion(public_key, &st.cfg.passkey_rp_id, &self.challenge, &self.authenticator_data, &self.client_data_json, &self.signature)
+    }
+}
+
+/// Whatever the reason, so that it says nothing about which passkeys exist.
+fn not_accepted() -> ApiError {
+    unauthorized("passkey not accepted")
+}
+
 /// POST /v1/auth/passkey: the account number and the wrapped account secret of the passkey
 /// that signed the challenge. Changes nothing: the recovery itself is POST /v1/auth/recover.
 pub async fn assert(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Body) -> ApiResult {
     st.rate_limit(&format!("recover:ip:{}", st.client_ip(&headers, peer)), st.limits.recover_ip)?;
     let req: AssertionRequest = parse_json(body, MAX_JSON_BODY).await?;
-    require_range("challenge", &req.challenge, 32, 32)?;
-    require_range("credential_id", &req.credential_id, 1, MAX_CREDENTIAL_ID_LEN)?;
-    require_range("authenticator_data", &req.authenticator_data, 37, MAX_AUTH_DATA_LEN)?;
-    require_range("client_data_json", &req.client_data_json, 1, MAX_CLIENT_DATA_LEN)?;
-    require_range("signature", &req.signature, 1, MAX_SIGNATURE_LEN)?;
-    let failed = || unauthorized("passkey not accepted");
+    req.check_sizes()?;
     if !challenge_valid(&st, &req.challenge, crate::now_millis()) {
-        return Err(failed());
+        return Err(not_accepted());
     }
     let row = sqlx::query("SELECT p.public_key, p.wrapped_key, a.number FROM account_passkeys p JOIN accounts a ON a.id = p.account_id WHERE p.credential_hash = ?")
         .bind(credential_hash(&req.credential_id))
         .fetch_optional(&st.db)
         .await?;
-    let Some(row) = row else { return Err(failed()) };
-    if !verify_assertion(&row.bytes("public_key"), &st.cfg.passkey_rp_id, &req.challenge, &req.authenticator_data, &req.client_data_json, &req.signature) {
-        return Err(failed());
+    let Some(row) = row else { return Err(not_accepted()) };
+    if !req.signed_by(&st, &row.bytes("public_key")) {
+        return Err(not_accepted());
     }
     Ok(reply(
         StatusCode::OK,
         json!({"number": row.string("number"), "wrapped_key": b64::encode(&row.bytes("wrapped_key"))}),
+    ))
+}
+
+fn device_message(recover_challenge: &[u8], passkey_challenge: &[u8]) -> Vec<u8> {
+    [DEVICE_CONTEXT, recover_challenge, passkey_challenge].concat()
+}
+
+#[derive(Deserialize)]
+struct AddDeviceRequest {
+    #[serde(flatten)]
+    assertion: AssertionRequest,
+    /// From POST /v1/auth/recover/challenge for the account's number.
+    #[serde(default, with = "b64")]
+    recover_challenge: Vec<u8>,
+    /// Signature of [`device_message`] with the key of the recovery phrase.
+    #[serde(default, with = "b64")]
+    recover_signature: Vec<u8>,
+    #[serde(default)]
+    device: Option<DeviceInfo>,
+}
+
+/// POST /v1/auth/passkey/device: adds a device to the passkey's account and changes nothing
+/// else. The passkey's signature alone is not enough: the recovery key, which the client has
+/// only once it opened the wrapped copy (with the passkey's own secret), signs as well.
+/// Answers like a linked device's login; the other devices are told (`devices_changed`).
+pub async fn add_device(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Body) -> ApiResult {
+    st.rate_limit(&format!("recover:ip:{}", st.client_ip(&headers, peer)), st.limits.recover_ip)?;
+    let req: AddDeviceRequest = parse_json(body, MAX_JSON_BODY).await?;
+    req.assertion.check_sizes()?;
+    require_len("recover_challenge", &req.recover_challenge, 32)?;
+    require_len("recover_signature", &req.recover_signature, ED25519_SIGNATURE_LEN)?;
+    let device = DeviceInfo::validate(req.device.as_ref())?;
+    let now = crate::now_millis();
+    if !challenge_valid(&st, &req.assertion.challenge, now) {
+        return Err(not_accepted());
+    }
+    let hash = credential_hash(&req.assertion.credential_id);
+    let row = sqlx::query("SELECT account_id, public_key FROM account_passkeys WHERE credential_hash = ?")
+        .bind(&hash)
+        .fetch_optional(&st.db)
+        .await?;
+    let Some(row) = row else { return Err(not_accepted()) };
+    if !req.assertion.signed_by(&st, &row.bytes("public_key")) {
+        return Err(not_accepted());
+    }
+    let account = row.string("account_id");
+    // Both challenges are single-use, even if what follows is refused.
+    if !st.passkey_challenges.take(&req.assertion.challenge, now) {
+        return Err(not_accepted());
+    }
+    let res = sqlx::query("DELETE FROM recovery_challenges WHERE challenge = ? AND account_id = ? AND expires_at >= ?")
+        .bind(&req.recover_challenge)
+        .bind(&account)
+        .bind(now)
+        .execute(&st.db)
+        .await?;
+    if res.rows_affected() != 1 {
+        return Err(not_accepted());
+    }
+    let msg = device_message(&req.recover_challenge, &req.assertion.challenge);
+
+    // Retry only the transaction: the challenges are already consumed.
+    let (row, device_id, token, replaced) = crate::db::retry_tx(|| async {
+        let mut tx = st.db.begin().await?;
+        let row = sqlx::query("SELECT number, wrapped_account_key, identity_key, kdf, recovery_public_key FROM accounts WHERE id = ? FOR UPDATE")
+            .bind(&account)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else { return Err(not_accepted()) };
+        // Under the account's lock: a recovery or a removal that took the passkey away in the
+        // meantime wins (and the recovery key is the current phrase's).
+        let still = sqlx::query("SELECT 1 AS ok FROM account_passkeys WHERE credential_hash = ? AND account_id = ? FOR UPDATE")
+            .bind(&hash)
+            .bind(&account)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if still.is_none() || !ed25519::verify(&row.bytes("recovery_public_key"), &msg, &req.recover_signature) {
+            return Err(not_accepted());
+        }
+        // Like a login: there may be no other device at hand to make room with.
+        let (device_id, token, replaced) = create_login_device(&st, &mut tx, &account, device).await?;
+        tx.commit().await?;
+        Ok((row, device_id, token, replaced))
+    })
+    .await?;
+    login_replaced(&st, &account, device_id, replaced);
+    st.hub.send_event(&account, device_id, &json!({"kind": "devices_changed"}));
+    info!(account = %account, device = device_id, "device added with a passkey");
+    let kdf = RawValue::from_string(row.string("kdf")).map_err(|e| internal_from("invalid stored kdf", e))?;
+    Ok(reply(
+        StatusCode::OK,
+        json!({
+            "account_id": account,
+            "number": row.string("number"),
+            "device_id": device_id,
+            "token": token,
+            "wrapped_account_key": b64::encode(&row.bytes("wrapped_account_key")),
+            "identity_key": b64::encode(&row.bytes("identity_key")),
+            "kdf": kdf,
+        }),
     ))
 }
 
@@ -476,6 +620,26 @@ mod tests {
     }
 
     const ES256: u8 = 0x26; // -7
+
+    #[test]
+    fn a_challenge_adds_one_device() {
+        let used = UsedChallenges::default();
+        assert!(used.take(&[1; 32], 1000));
+        assert!(!used.take(&[1; 32], 1001));
+        assert!(used.take(&[2; 32], 1001));
+        // Forgotten once no challenge of that age is valid any more.
+        used.take(&[3; 32], 1002 + CHALLENGE_TTL_MS);
+        assert_eq!(used.0.lock().unwrap().len(), 1);
+    }
+
+    /// What signs a recovery does not add a device, and the other way round.
+    #[test]
+    fn the_device_signature_has_its_own_context() {
+        let msg = device_message(&[1; 32], &[2; 32]);
+        assert_eq!(msg.len(), DEVICE_CONTEXT.len() + 64);
+        assert!(!msg.starts_with(b"chatapp-recover-v1:"));
+        assert_ne!(msg, device_message(&[2; 32], &[1; 32]));
+    }
 
     #[test]
     fn a_new_passkey_is_read_from_its_attestation() {

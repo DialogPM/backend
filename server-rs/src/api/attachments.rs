@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
@@ -19,6 +19,7 @@ use tracing::{error, warn};
 use super::keys::null_default;
 use super::{no_content, reply};
 use crate::auth::Principal;
+use crate::db::RowExt;
 use crate::error::{
     bad_request, conflict, forbidden, internal_from, not_found, rate_limited, storage_unavailable,
     too_large, ApiError, ApiResult,
@@ -32,14 +33,22 @@ use crate::validate::{parse_json, MAX_JSON_BODY};
 pub const ATTACHMENT_CREATED: i64 = 0;
 pub const ATTACHMENT_UPLOADING: i64 = 1;
 pub const ATTACHMENT_UPLOADED: i64 = 2;
+/// A resumable upload that was cancelled or refused (api/attachment_uploads.rs): nothing is
+/// stored, the row stays for the daily quota.
+pub const ATTACHMENT_GIVEN_UP: i64 = 3;
 
 pub const KIND_MESSAGE: &str = "message";
 pub const KIND_AVATAR: &str = "avatar";
 
-/// Avatars are kept for as long as anything may refer to them (they never expire), so they
+/// Avatars are kept for as long as anything may refer to them (they have no expiry), so they
 /// get a much smaller limit than message attachments. Clients upload a 512x512 JPEG,
 /// encrypted, and refuse to download avatars above 8 MiB.
 pub const MAX_AVATAR_BYTES: i64 = 8 << 20;
+
+/// How long an avatar stays after its owner replaced it (`avatar_replaced`). A device that was
+/// offline still holds the old profile and may publish it again; devices are unlinked after 30
+/// days without a sign of life by default.
+pub const SUPERSEDED_AVATAR_KEEP_MS: i64 = 30 * 86_400_000;
 
 /// Uploads one account may stream at the same time (each holds a connection and up to 32 MiB
 /// of memory or a temporary file). Clients upload the attachments of a message one by one.
@@ -82,7 +91,7 @@ impl Drop for UploadSlot {
 
 /// Deadline for streaming `size` bytes: a fixed allowance plus a very conservative minimum
 /// throughput of 64 KiB/s.
-fn transfer_timeout(size: i64) -> Duration {
+pub(crate) fn transfer_timeout(size: i64) -> Duration {
     Duration::from_secs(5 * 60 + (size.max(0) / (64 << 10)) as u64)
 }
 
@@ -92,6 +101,9 @@ struct CreateRequest {
     size: Option<i64>,
     #[serde(default, deserialize_with = "null_default")]
     kind: String,
+    /// It will be sent in pieces (api/attachment_uploads.rs).
+    #[serde(default, deserialize_with = "null_default")]
+    resumable: bool,
 }
 
 pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
@@ -134,23 +146,72 @@ pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> Api
         e.retry_after = Some(Duration::from_secs(3600));
         return Err(e);
     }
+    if req.kind == KIND_AVATAR {
+        let total: i64 = sqlx::query("SELECT CAST(COALESCE(SUM(size), 0) AS SIGNED) AS v FROM attachments WHERE owner_id = ? AND kind = ?")
+            .bind(&p.account)
+            .bind(KIND_AVATAR)
+            .fetch_one(&mut *tx)
+            .await?
+            .i64("v");
+        if total + size > st.cfg.avatar_total_bytes {
+            let mut e = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded", "avatar storage quota reached");
+            e.retry_after = Some(Duration::from_secs(24 * 3600));
+            return Err(e);
+        }
+    }
     let id = ids::new_attachment_id();
-    sqlx::query!(
-        "INSERT INTO attachments (id, owner_id, kind, size, state, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        &id,
-        &p.account,
-        &req.kind,
-        size,
-        ATTACHMENT_CREATED,
-        crate::now_millis()
-    )
-    .execute(&mut *tx)
-    .await?;
+    let now = crate::now_millis();
+    sqlx::query("INSERT INTO attachments (id, owner_id, kind, size, state, created_at, upload_device) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id)
+        .bind(&p.account)
+        .bind(&req.kind)
+        .bind(size)
+        .bind(ATTACHMENT_CREATED)
+        .bind(now)
+        .bind(req.resumable.then_some(p.device))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(reply(StatusCode::OK, json!({"id": id})))
+    let mut answer = json!({"id": id});
+    if req.resumable {
+        answer["upload"] = super::attachment_uploads::limits_json(now);
+    }
+    Ok(reply(StatusCode::OK, answer))
 }
 
-fn path_attachment_id(id: &str) -> Result<String, ApiError> {
+/// Notes that `account` put the avatar `new` where `old` was (its profile, or a v1 group), in the
+/// transaction that does it: jobs.rs removes `old` after `SUPERSEDED_AVATAR_KEEP_MS`.
+///
+/// Only an avatar the account uploaded itself is noted. The server does not check whose avatar a
+/// profile or a group names, so an account could otherwise have somebody else's removed by naming
+/// it once and replacing it: that of a private group (v2) is known to its members only, and the
+/// server cannot tell that it is in use.
+pub(crate) async fn avatar_replaced(
+    tx: &mut sqlx::MySqlConnection,
+    account: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    if let Some(new) = new {
+        sqlx::query("DELETE FROM superseded_avatars WHERE id = ?").bind(new).execute(&mut *tx).await?;
+    }
+    if let Some(old) = old.filter(|old| Some(*old) != new) {
+        sqlx::query(
+            "INSERT INTO superseded_avatars (id, superseded_at)
+             SELECT id, ? FROM attachments WHERE id = ? AND owner_id = ? AND kind = ?
+             ON DUPLICATE KEY UPDATE superseded_at = VALUES(superseded_at)",
+        )
+        .bind(crate::now_millis())
+        .bind(old)
+        .bind(account)
+        .bind(KIND_AVATAR)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) fn path_attachment_id(id: &str) -> Result<String, ApiError> {
     if !ids::valid_attachment_id(id) {
         return Err(bad_request(
             "id must be a 32-character lowercase hex attachment id",
@@ -189,13 +250,16 @@ pub async fn upload(
     let Some(slot) = st.uploads.acquire(&p.account, MAX_CONCURRENT_UPLOADS) else {
         return Err(rate_limited(Duration::from_secs(5)));
     };
-    // Claim the upload slot atomically (only once).
-    let res =
-        sqlx::query!("UPDATE attachments SET state = ? WHERE id = ? AND owner_id = ? AND state = ?", ATTACHMENT_UPLOADING, &id, &p.account, ATTACHMENT_CREATED)
-            .execute(&st.db)
-            .await?;
+    // Claim the upload slot atomically (only once, and not one opened for pieces).
+    let res = sqlx::query("UPDATE attachments SET state = ? WHERE id = ? AND owner_id = ? AND state = ? AND upload_device IS NULL")
+        .bind(ATTACHMENT_UPLOADING)
+        .bind(&id)
+        .bind(&p.account)
+        .bind(ATTACHMENT_CREATED)
+        .execute(&st.db)
+        .await?;
     if res.rows_affected() != 1 {
-        return Err(conflict("attachment already uploaded"));
+        return Err(conflict("attachment already uploaded, or uploaded in pieces"));
     }
     // From here on the transfer runs in its own task, so the slot is released (or the upload
     // completed) even if the client goes away and this request future is dropped.
@@ -264,33 +328,117 @@ pub async fn download(
     State(st): State<AppState>,
     _p: Principal,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult {
     let id = path_attachment_id(&id)?;
-    let row = sqlx::query!("SELECT state AS `state: i64` FROM attachments WHERE id = ?", &id)
+    let size = sqlx::query("SELECT size FROM attachments WHERE id = ? AND state = ?")
+        .bind(&id)
+        .bind(ATTACHMENT_UPLOADED)
         .fetch_optional(&st.db)
-        .await?;
-    if row.is_none_or(|r| r.state != ATTACHMENT_UPLOADED) {
-        return Err(not_found("unknown attachment"));
+        .await?
+        .ok_or_else(|| not_found("unknown attachment"))?
+        .i64("size")
+        .max(0) as u64;
+    // Uploaded only once: what is behind an id never changes.
+    let etag = format!("\"{id}\"");
+    serve_object(&st, &id, "application/octet-stream", "unknown attachment", size, Some(&etag), &headers).await
+}
+
+/// The part of a file a `Range` header asks for.
+#[derive(Debug, PartialEq)]
+enum Part {
+    /// No range, or one this server does not serve (several parts, other units): the whole file,
+    /// as HTTP allows.
+    Whole,
+    /// First byte and the one after the last.
+    Bytes(u64, u64),
+    /// Nothing of the file is in the range.
+    Outside,
+}
+
+fn requested_part(range: Option<&str>, size: u64) -> Part {
+    let Some((a, b)) = range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) else { return Part::Whole };
+    let num = |s: &str| if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) { None } else { s.parse::<u64>().ok() };
+    let (start, end) = match (num(a), num(b)) {
+        (Some(a), Some(b)) if a <= b => (a, size.min(b.saturating_add(1))),
+        (Some(a), None) if b.is_empty() => (a, size),
+        // The last n bytes.
+        (None, Some(n)) if a.is_empty() => (if n == 0 { size } else { size.saturating_sub(n) }, size),
+        _ => return Part::Whole,
+    };
+    if start < end { Part::Bytes(start, end) } else { Part::Outside }
+}
+
+/// The part a request asks for. With `If-Range` the range counts only for the object it names:
+/// another one is sent whole.
+fn part_of(headers: &HeaderMap, size: u64, etag: Option<&str>) -> Part {
+    let get = |name| headers.get(name).and_then(|v: &header::HeaderValue| v.to_str().ok());
+    if headers.contains_key(header::IF_RANGE) && (etag.is_none() || get(header::IF_RANGE) != etag) {
+        return Part::Whole;
     }
-    let (stream, size) = match st.store.get(&id).await {
+    requested_part(get(header::RANGE), size)
+}
+
+/// Answers with an object of `size` bytes, whole or the range the request asks for (a download
+/// that broke off goes on from there); `missing`: the message of the 404.
+pub(super) async fn serve_object(
+    st: &AppState,
+    key: &str,
+    content_type: &str,
+    missing: &str,
+    size: u64,
+    etag: Option<&str>,
+    headers: &HeaderMap,
+) -> ApiResult {
+    let mut resp = match part_of(headers, size, etag) {
+        Part::Whole => stream_object(st, key, content_type, missing).await?,
+        Part::Bytes(start, end) => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{}/{size}", end - 1))
+            .header(header::CONTENT_LENGTH, (end - start).to_string())
+            .body(timed_body(st.store.get_range(key, start, end), key, end - start))
+            .map_err(|e| internal_from("build range response", e))?,
+        Part::Outside => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+            .body(Body::empty())
+            .map_err(|e| internal_from("build range response", e))?,
+    };
+    resp.headers_mut().insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+    if let Some(v) = etag.and_then(|e| header::HeaderValue::from_str(e).ok()) {
+        resp.headers_mut().insert(header::ETAG, v);
+    }
+    Ok(resp)
+}
+
+/// A download's body with its write deadline: the stream ends (and the connection breaks) once
+/// it passes.
+pub(super) fn timed_body(stream: crate::storage::ByteStream, key: &str, size: u64) -> Body {
+    let deadline = tokio::time::sleep(transfer_timeout(size as i64));
+    let log_id = key.to_string();
+    Body::from_stream(
+        stream
+            .take_until(deadline)
+            .inspect_err(move |e| warn!(attachment = %log_id, error = %e, "attachment download interrupted")),
+    )
+}
+
+/// Answers with an object of the store as it is, streamed; `missing`: the message of the 404.
+pub(super) async fn stream_object(st: &AppState, key: &str, content_type: &str, missing: &str) -> ApiResult {
+    let (stream, size) = match st.store.get(key).await {
         Ok(v) => v,
-        Err(StorageError::NotFound) => return Err(not_found("unknown attachment")),
+        Err(StorageError::NotFound) => return Err(not_found(missing)),
         Err(e) => {
-            error!(attachment = %id, error = %e, "attachment download from storage failed");
+            error!(attachment = %key, error = %e, "attachment download from storage failed");
             return Err(storage_unavailable(e));
         }
     };
-    // Write deadline: the stream ends (and the connection breaks) once it passes.
-    let deadline = tokio::time::sleep(transfer_timeout(size as i64));
-    let log_id = id.clone();
-    let stream = stream.take_until(deadline).inspect_err(
-        move |e| warn!(attachment = %log_id, error = %e, "attachment download interrupted"),
-    );
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, size.to_string())
-        .body(Body::from_stream(stream))
+        .body(timed_body(stream, key, size))
         .map_err(|e| internal_from("build download response", e))
 }
 
@@ -337,8 +485,43 @@ mod tests {
     #[test]
     fn create_request_fields_are_optional() {
         let r: CreateRequest = crate::validate::parse_json_bytes(br#"{"size":10,"kind":"avatar"}"#).unwrap();
-        assert_eq!((r.size, r.kind.as_str()), (Some(10), KIND_AVATAR));
+        assert_eq!((r.size, r.kind.as_str(), r.resumable), (Some(10), KIND_AVATAR, false));
+        assert!(crate::validate::parse_json_bytes::<CreateRequest>(br#"{"size":10,"kind":"message","resumable":true}"#).unwrap().resumable);
         let r: CreateRequest = crate::validate::parse_json_bytes(br#"{"kind":null}"#).unwrap();
         assert_eq!((r.size, r.kind.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn ranges() {
+        let part = |r| requested_part(Some(r), 1000);
+        assert_eq!(requested_part(None, 1000), Part::Whole);
+        assert_eq!(part("bytes=0-0"), Part::Bytes(0, 1));
+        assert_eq!(part("bytes=100-"), Part::Bytes(100, 1000));
+        assert_eq!(part("bytes=100-5000"), Part::Bytes(100, 1000));
+        assert_eq!(part("bytes=100-18446744073709551615"), Part::Bytes(100, 1000));
+        assert_eq!(part("bytes=-100"), Part::Bytes(900, 1000));
+        assert_eq!(part("bytes=-5000"), Part::Bytes(0, 1000));
+        for r in ["bytes=1000-", "bytes=-0", "bytes=5000-6000"] {
+            assert_eq!(part(r), Part::Outside, "{r}");
+        }
+        for r in ["bytes=5-4", "bytes=0-1,5-6", "items=0-1", "bytes=a-b", "bytes=-", "bytes=+1-2", ""] {
+            assert_eq!(part(r), Part::Whole, "{r}");
+        }
+    }
+
+    #[test]
+    fn a_range_of_another_object_is_not_served() {
+        let headers = |if_range: Option<&'static str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::RANGE, header::HeaderValue::from_static("bytes=10-"));
+            if let Some(v) = if_range {
+                h.insert(header::IF_RANGE, header::HeaderValue::from_static(v));
+            }
+            h
+        };
+        assert_eq!(part_of(&headers(None), 100, Some("\"a\"")), Part::Bytes(10, 100));
+        assert_eq!(part_of(&headers(Some("\"a\"")), 100, Some("\"a\"")), Part::Bytes(10, 100));
+        assert_eq!(part_of(&headers(Some("\"b\"")), 100, Some("\"a\"")), Part::Whole);
+        assert_eq!(part_of(&headers(Some("\"a\"")), 100, None), Part::Whole);
     }
 }

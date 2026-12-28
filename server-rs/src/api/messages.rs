@@ -163,6 +163,11 @@ pub struct SendRequest {
     /// would be wrong. Ignored on a call offer (`call_id`).
     #[serde(default)]
     pub no_push: bool,
+    /// Set by the sender's client on a message sent without sound: the push for it, if any,
+    /// makes none. Ignored on a call offer. Not stored and not passed on in the envelope (the recipient's app reads it in
+    /// the encrypted content).
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 pub fn validate_content(content: &[u8]) -> Result<(), ApiError> {
@@ -208,7 +213,7 @@ pub async fn send_messages(
     let req: SendRequest = parse_json(body, max_send_body(st)).await?;
     validate_timestamp(req.timestamp)?;
     let wake = match req.call_id.as_deref() {
-        None | Some("") => Wake::Message,
+        None | Some("") => Wake::message(req.quiet),
         Some(id) if crate::push::valid_call_id(id) => Wake::Call { call_id: id.to_string() },
         Some(_) => return Err(bad_request("invalid call_id")),
     };
@@ -331,7 +336,7 @@ pub fn deliver(st: &AppState, envs: &[Envelope], ephemeral: bool) {
     deliver_wake(st, envs, ephemeral, Some(&Wake::Message))
 }
 
-/// [`deliver`] announcing `wake` (a call offer) in the pushes; no push at all when None.
+/// [`deliver`] announcing `wake` (a call offer, a message without sound) in the pushes; no push at all when None.
 pub fn deliver_wake(st: &AppState, envs: &[Envelope], ephemeral: bool, wake: Option<&Wake>) {
     crate::metrics::bump(crate::metrics::ENVELOPES_SENT, envs.len() as i64);
     for e in envs {

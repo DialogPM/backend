@@ -35,6 +35,12 @@ const MAX_PROVISIONING_BODY: usize = 8 << 10;
 const MAX_LINK_PAYLOAD: usize = 4 << 10;
 /// Sessions live in memory: cap them so unauthenticated requests cannot exhaust it.
 const MAX_PROVISIONING_SESSIONS: usize = 10000;
+/// Sessions of new devices (mode "new", which need no account) at most: the rest is kept for
+/// those a logged-in device opens.
+const MAX_NEW_SESSIONS: usize = 8000;
+/// A new device asks for the state of its session every few seconds. When there is no room, the
+/// sessions nobody asked for in this long make it.
+const ABANDONED_AFTER_MS: i64 = 60 * 1000;
 
 struct Session {
     mode: String,  // "new" | "existing"
@@ -52,6 +58,8 @@ struct Session {
     approver_device: Option<i64>,
     link_token: String,
     expires_at: i64,
+    /// When it was created or last polled.
+    seen_at: i64,
 }
 
 impl Session {
@@ -100,6 +108,27 @@ impl Sessions {
             self.sessions.remove(id);
         }
         self.sessions.get_mut(id)
+    }
+
+    /// Adds a session, unless there is no room for one of its mode.
+    fn insert(&mut self, id: String, sess: Session, now: i64) -> bool {
+        if !self.has_room(&sess.mode) {
+            self.cleanup();
+            if !self.has_room(&sess.mode) {
+                self.sessions.retain(|_, s| !(s.mode == "new" && s.state == "waiting" && now - s.seen_at > ABANDONED_AFTER_MS));
+            }
+            if !self.has_room(&sess.mode) {
+                return false;
+            }
+        }
+        self.sessions.insert(id, sess);
+        true
+    }
+
+    fn has_room(&self, mode: &str) -> bool {
+        self.sessions.len() < MAX_PROVISIONING_SESSIONS
+            // Counted only when there may be too many.
+            && (mode != "new" || self.sessions.len() < MAX_NEW_SESSIONS || self.sessions.values().filter(|s| s.mode == "new").count() < MAX_NEW_SESSIONS)
     }
 
     fn cleanup(&mut self) {
@@ -194,6 +223,7 @@ pub async fn create(State(st): State<AppState>, req: Request) -> ApiResult {
     };
     let poll_key = random_b64(32);
     let creator_key = hash_key(&poll_key);
+    let now = crate::now_millis();
     let sess = Session {
         mode: req.mode.clone(),
         state: "waiting".into(),
@@ -204,19 +234,13 @@ pub async fn create(State(st): State<AppState>, req: Request) -> ApiResult {
         payload: None,
         approver_device: None,
         link_token: String::new(),
-        expires_at: crate::now_millis() + PROVISIONING_TTL_MS,
+        expires_at: now + PROVISIONING_TTL_MS,
+        seen_at: now,
     };
     let id = hex::encode(ids::random_bytes(16));
     let expires_at = sess.expires_at;
-    {
-        let mut ps = st.prov.lock();
-        if ps.sessions.len() >= MAX_PROVISIONING_SESSIONS {
-            ps.cleanup();
-            if ps.sessions.len() >= MAX_PROVISIONING_SESSIONS {
-                return Err(rate_limited(Duration::from_secs(60)));
-            }
-        }
-        ps.sessions.insert(id.clone(), sess);
+    if !st.prov.lock().insert(id.clone(), sess, now) {
+        return Err(rate_limited(Duration::from_secs(60)));
     }
     Ok(reply(
         StatusCode::OK,
@@ -301,6 +325,7 @@ pub async fn poll(
     if !is_new && !is_creator {
         return Err(session_not_found());
     }
+    sess.seen_at = crate::now_millis();
     let mut out = sess.view();
     if is_new && sess.state == "approved" {
         let payload = sess.payload.take();
@@ -483,6 +508,7 @@ mod tests {
             new_key: None,
             payload: None,
             approver_device: None,
+            seen_at: 0,
             link_token: String::new(),
             expires_at: crate::now_millis() + PROVISIONING_TTL_MS,
         }
@@ -544,5 +570,46 @@ mod tests {
         let mut left: Vec<_> = ps.sessions.keys().cloned().collect();
         left.sort();
         assert_eq!(left, ["b2", "w"]);
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    fn session(mode: &str, state: &str, seen_at: i64) -> Session {
+        Session {
+            mode: mode.into(),
+            state: state.into(),
+            device_name: String::new(),
+            account: String::new(),
+            creator_key: Vec::new(),
+            new_key: None,
+            payload: None,
+            approver_device: None,
+            link_token: String::new(),
+            expires_at: crate::now_millis() + PROVISIONING_TTL_MS,
+            seen_at,
+        }
+    }
+
+    #[test]
+    fn abandoned_sessions_make_room_and_new_devices_do_not_take_it_all() {
+        let now = crate::now_millis();
+        let mut ps = Sessions::default();
+        for i in 0..MAX_NEW_SESSIONS {
+            assert!(ps.insert(format!("n{i}"), session("new", "waiting", now), now));
+        }
+        // All of them are being polled: no room for one more, but for a logged-in device.
+        assert!(!ps.insert("late".into(), session("new", "waiting", now), now));
+        assert!(ps.insert("mine".into(), session("existing", "waiting", now), now));
+        // One that was approved stays, those nobody asks for go.
+        ps.sessions.get_mut("n0").unwrap().state = "approved".into();
+        ps.sessions.get_mut("n1").unwrap().seen_at = now + ABANDONED_AFTER_MS;
+        let later = now + ABANDONED_AFTER_MS + 1;
+        assert!(ps.insert("late".into(), session("new", "waiting", later), later));
+        let mut left: Vec<&str> = ps.sessions.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["late", "mine", "n0", "n1"]);
     }
 }

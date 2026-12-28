@@ -4,6 +4,9 @@
 //!
 //! VoIP pushes wake the app even when it was terminated, and iOS requires the app to report
 //! every one of them to CallKit right away: they are sent for call offers only.
+//!
+//! The admin app gets ordinary alerts through the same client, on a topic of its own
+//! ([`Apns::send_alert`], admin/push.rs).
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +24,19 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const JWT_LIFETIME: Duration = Duration::from_secs(40 * 60);
 /// A call push older than this is dropped by APNs (the caller stopped ringing).
 const CALL_TTL_SECS: u64 = 60;
+/// An alert for the admin app waits this long for a phone that is off.
+const ALERT_TTL_SECS: u64 = 24 * 3600;
+
+/// What tells one kind of push from another in the request to APNs.
+#[derive(Clone, Copy)]
+struct Kind<'a> {
+    push_type: &'static str,
+    ttl_secs: u64,
+    /// A later push with the same id takes the place of the one shown.
+    collapse_id: Option<&'a str>,
+}
+
+const VOIP: Kind<'static> = Kind { push_type: "voip", ttl_secs: CALL_TTL_SECS, collapse_id: None };
 
 pub struct Apns {
     base: String,
@@ -108,21 +124,25 @@ impl Apns {
         Ok(tok)
     }
 
-    async fn send_once(&self, token: &str, body: &str, refresh: bool) -> Result<(), AttemptError> {
+    async fn send_once(&self, kind: Kind<'_>, token: &str, body: &str, refresh: bool) -> Result<(), AttemptError> {
         let jwt = self
             .provider_token(refresh)
             .await
             .map_err(|e| (false, Duration::ZERO, PushError::Other(format!("apns: {e}"))))?;
-        let resp = self
+        let mut req = self
             .client
             .post(format!("{}/3/device/{token}", self.base))
             .bearer_auth(jwt)
             .header("apns-topic", &self.topic)
-            .header("apns-push-type", "voip")
+            .header("apns-push-type", kind.push_type)
             .header("apns-priority", "10")
-            .header("apns-expiration", (now_secs() + CALL_TTL_SECS).to_string())
+            .header("apns-expiration", (now_secs() + kind.ttl_secs).to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string())
+            .body(body.to_string());
+        if let Some(id) = kind.collapse_id {
+            req = req.header("apns-collapse-id", id);
+        }
+        let resp = req
             .send()
             .await
             // The URL holds the device token: never in an error message.
@@ -176,6 +196,14 @@ pub(crate) fn voip_body(tag: &str, call_id: &str) -> String {
     b.to_string()
 }
 
+/// An APNs device token is hex; anything else cannot be put in the URL path.
+fn check_token(token: &str) -> Result<(), PushError> {
+    if token.is_empty() || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PushError::InvalidToken("apns: malformed device token".into()));
+    }
+    Ok(())
+}
+
 impl Apns {
     /// Checks `token` and `wake`, and gives the body of the push.
     fn prepare(token: &str, tag: &str, wake: &Wake) -> Result<String, PushError> {
@@ -183,11 +211,33 @@ impl Apns {
             // Apple ends VoIP delivery to apps that do not report a call for each push.
             return Err(PushError::Other("apns: VoIP pushes are for calls only".into()));
         };
-        // An APNs device token is hex; anything else cannot be put in the URL path.
-        if token.is_empty() || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(PushError::InvalidToken("apns: malformed device token".into()));
-        }
+        check_token(token)?;
         Ok(voip_body(tag, call_id))
+    }
+
+    /// Sends `body`, with the retries of every push.
+    async fn deliver(&self, kind: Kind<'_>, token: &str, body: &str) -> Result<(), PushError> {
+        let refresh = std::sync::atomic::AtomicBool::new(false);
+        with_retries(|| {
+            let again = refresh.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let refresh = &refresh;
+            Box::pin(async move {
+                let r = self.send_once(kind, token, body, again).await;
+                if let Err((true, _, PushError::Other(m))) = &r {
+                    if m.contains("ProviderToken") {
+                        refresh.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                r
+            })
+        })
+        .await
+    }
+
+    /// Shows an alert (`body`: the whole payload) in the app of this client's topic.
+    pub(crate) async fn send_alert(&self, token: &str, body: &str, collapse_id: Option<&str>) -> Result<(), PushError> {
+        check_token(token)?;
+        self.deliver(Kind { push_type: "alert", ttl_secs: ALERT_TTL_SECS, collapse_id }, token, body).await
     }
 
     /// One attempt (a second one when APNs refused the provider token, with a new one), with
@@ -195,9 +245,9 @@ impl Apns {
     /// retries by itself.
     pub(crate) async fn try_send(&self, token: &str, tag: &str, wake: &Wake) -> Result<(), AttemptError> {
         let body = Self::prepare(token, tag, wake).map_err(|e| (false, Duration::ZERO, e))?;
-        match self.send_once(token, &body, false).await {
+        match self.send_once(VOIP, token, &body, false).await {
             Err((true, _, PushError::Other(m))) if m.contains("ProviderToken") => {
-                self.send_once(token, &body, true).await
+                self.send_once(VOIP, token, &body, true).await
             }
             r => r,
         }
@@ -208,22 +258,7 @@ impl Notifier for Apns {
     fn send<'a>(&'a self, token: &'a str, tag: &'a str, wake: &'a Wake) -> BoxFuture<'a, Result<(), PushError>> {
         Box::pin(async move {
             let body = Self::prepare(token, tag, wake)?;
-            let refresh = std::sync::atomic::AtomicBool::new(false);
-            with_retries(|| {
-                let again = refresh.swap(false, std::sync::atomic::Ordering::SeqCst);
-                let refresh = &refresh;
-                let body = &body;
-                Box::pin(async move {
-                    let r = self.send_once(token, body, again).await;
-                    if let Err((true, _, PushError::Other(m))) = &r {
-                        if m.contains("ProviderToken") {
-                            refresh.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                    r
-                })
-            })
-            .await
+            self.deliver(VOIP, token, &body).await
         })
     }
 }

@@ -4,7 +4,7 @@
 //! chatserver push-gateway                              serves POST /v1/push (and a page at /)
 //! chatserver push-gateway keys add <name> [--per-minute N] [--per-day N]
 //! chatserver push-gateway keys list
-//! chatserver push-gateway keys disable|enable|remove <name>
+//! chatserver push-gateway keys disable|enable|remove|approve|reject <name>
 //! ```
 //!
 //! It lets servers run by other people wake the phones of their own users. Only the publisher
@@ -16,20 +16,26 @@
 //! one request and forgotten, and is never logged. Its only state is the keys file (names,
 //! hashes of the keys and quotas) and, in memory, how many pushes each key asked for.
 //!
+//! With CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN it also serves the pages where a key is asked for,
+//! accepted by the operator and replaced by its owner (panel.rs).
+//!
 //! Environment: CHATAPP_FCM_CREDENTIALS_FILE (required), CHATAPP_PUSH_GATEWAY_KEYS_FILE
-//! (required), CHATAPP_LISTEN_ADDR (default ":8080"), CHATAPP_LOG_LEVEL, CHATAPP_LOG_FORMAT.
+//! (required), CHATAPP_LISTEN_ADDR (default ":8080"), CHATAPP_MAX_CONNECTIONS (default 2000),
+//! CHATAPP_LOG_LEVEL, CHATAPP_LOG_FORMAT. CHATAPP_TRUSTED_PROXY_HEADER (e.g. X-Forwarded-For)
+//! and CHATAPP_TRUSTED_PROXIES, as for the server: without the header everyone behind the
+//! reverse proxy shares the limits of the pages.
 //! With CHATAPP_APNS_KEY_FILE, CHATAPP_APNS_KEY_ID and CHATAPP_APNS_TEAM_ID (and
 //! CHATAPP_APNS_TOPIC, CHATAPP_APNS_SANDBOX; as for the server) it also sends the calls of
 //! iPhones as VoIP pushes: POST /v1/push/voip.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -40,6 +46,8 @@ use tracing::{debug, info, warn};
 use crate::push::apns::Apns;
 use crate::push::fcm::Fcm;
 use crate::push::gateway::valid_key;
+mod panel;
+
 use crate::push::{valid_call_id, valid_tag, AttemptError, PushError, Wake, MAX_TOKEN_LEN, MAX_VOIP_TOKEN_LEN};
 
 pub const USAGE: &str = "usage:
@@ -48,7 +56,9 @@ pub const USAGE: &str = "usage:
   chatserver push-gateway keys list
   chatserver push-gateway keys disable <name>
   chatserver push-gateway keys enable <name>
-  chatserver push-gateway keys remove <name>";
+  chatserver push-gateway keys remove <name>
+  chatserver push-gateway keys approve <name>
+  chatserver push-gateway keys reject <name>";
 
 /// Quota of a new key unless given: enough for a server of a few hundred people (the server
 /// already sends at most one message push per device every ten seconds).
@@ -66,6 +76,9 @@ pub enum Command {
     Disable { name: String },
     Enable { name: String },
     Remove { name: String },
+    /// Accepts a request made on the gateway's pages (panel.rs).
+    Approve { name: String },
+    Reject { name: String },
 }
 
 /// A key's name: 1..40 of lowercase letters, digits, '-', '_' and '.'.
@@ -94,6 +107,8 @@ pub fn parse(args: &[String]) -> Result<Option<Command>, String> {
         ["keys", "disable", n] => Ok(Some(Command::Disable { name: name(Some(n))? })),
         ["keys", "enable", n] => Ok(Some(Command::Enable { name: name(Some(n))? })),
         ["keys", "remove", n] => Ok(Some(Command::Remove { name: name(Some(n))? })),
+        ["keys", "approve", n] => Ok(Some(Command::Approve { name: name(Some(n))? })),
+        ["keys", "reject", n] => Ok(Some(Command::Reject { name: name(Some(n))? })),
         ["keys", "add", more @ ..] => {
             let (mut per_minute, mut per_day) = (DEFAULT_PER_MINUTE, DEFAULT_PER_DAY);
             let mut key_name: Option<String> = None;
@@ -133,11 +148,31 @@ pub fn parse(args: &[String]) -> Result<Option<Command>, String> {
 // ---------------------------------------------------------------------------------------
 // The keys file
 
-/// One server allowed to use the gateway. The key itself is not kept, only its SHA-256.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Where an entry stands with the operator. Keys made on the command line are active from
+/// the start; a request made on the gateway's pages waits until it is accepted.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    #[default]
+    Active,
+    Pending,
+    Rejected,
+}
+
+impl Status {
+    fn is_active(&self) -> bool {
+        *self == Status::Active
+    }
+}
+
+/// One server allowed to use the gateway, or one that asked to be. The key itself is not
+/// kept, only its SHA-256.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct KeyEntry {
     name: String,
-    /// SHA-256 of the key, hex.
+    /// SHA-256 of the key, hex. Empty while there is no key: a request that waits, or one
+    /// that was accepted and whose owner did not create the key yet.
+    #[serde(default)]
     hash: String,
     per_minute: u32,
     per_day: u32,
@@ -146,6 +181,40 @@ struct KeyEntry {
     /// Unix seconds.
     #[serde(default)]
     created: u64,
+    #[serde(default, skip_serializing_if = "Status::is_active")]
+    status: Status,
+    /// SHA-256 of the management code of whoever asked for the key on the gateway's pages
+    /// (hex); empty for a key made on the command line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manage: String,
+    /// What the person wrote when asking: the server, a note for the operator, a contact.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    server: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    contact: String,
+}
+
+impl KeyEntry {
+    fn state(&self) -> &'static str {
+        match self.status {
+            Status::Pending => "pending",
+            Status::Rejected => "rejected",
+            Status::Active if self.disabled => "disabled",
+            Status::Active if self.hash.is_empty() => "accepted, no key yet",
+            Status::Active => "active",
+        }
+    }
+
+    /// Whether pushes may be asked for with this entry's key.
+    fn usable(&self) -> bool {
+        self.status == Status::Active && !self.hash.is_empty()
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 fn key_hash(key: &str) -> String {
@@ -168,8 +237,16 @@ fn read_keys(path: &Path) -> Result<Vec<KeyEntry>, String> {
         if !valid_name(&k.name) || !names.insert(k.name.as_str()) {
             return Err(format!("{}: invalid or repeated key name {:?}", path.display(), k.name));
         }
-        if k.hash.len() != 64 || !k.hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if (!k.hash.is_empty() && !is_sha256_hex(&k.hash)) || (!k.manage.is_empty() && !is_sha256_hex(&k.manage)) {
             return Err(format!("{}: key {:?} has a malformed hash", path.display(), k.name));
+        }
+        // Only an accepted entry has a key.
+        if !k.hash.is_empty() && k.status != Status::Active {
+            return Err(format!("{}: key {:?} is not accepted and has a key", path.display(), k.name));
+        }
+        // An entry without a key belongs to someone who can create it, or it is dead weight.
+        if k.hash.is_empty() && k.manage.is_empty() {
+            return Err(format!("{}: key {:?} has neither a key nor an owner", path.display(), k.name));
         }
     }
     Ok(keys)
@@ -190,10 +267,15 @@ fn write_keys(path: &Path, keys: &[KeyEntry]) -> Result<(), String> {
     Ok(())
 }
 
-fn new_key() -> String {
+/// A secret of 256 random bits behind `prefix`.
+fn new_secret(prefix: &str) -> String {
     use base64::Engine;
     let bytes: [u8; 32] = rand::random();
-    format!("{KEY_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    format!("{prefix}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn new_key() -> String {
+    new_secret(KEY_PREFIX)
 }
 
 fn unix_now() -> u64 {
@@ -218,7 +300,7 @@ fn edit_keys(path: &Path, cmd: &Command) -> Result<String, String> {
                     k.name,
                     k.per_minute,
                     k.per_day,
-                    if k.disabled { "disabled" } else { "active" }
+                    k.state()
                 );
             }
             return Ok(out);
@@ -233,8 +315,8 @@ fn edit_keys(path: &Path, cmd: &Command) -> Result<String, String> {
                 hash: key_hash(&key),
                 per_minute: *per_minute,
                 per_day: *per_day,
-                disabled: false,
                 created: unix_now(),
+                ..KeyEntry::default()
             });
             format!(
                 "key for {name} ({per_minute} pushes a minute, {per_day} a day), shown only now:\n{key}\n\
@@ -256,6 +338,23 @@ fn edit_keys(path: &Path, cmd: &Command) -> Result<String, String> {
             keys.remove(i);
             format!("{name} removed")
         }
+        Command::Approve { name } => {
+            let i = find(&mut keys, name)?;
+            if keys[i].status == Status::Active {
+                return Err(format!("{name} is accepted already"));
+            }
+            keys[i].status = Status::Active;
+            format!("{name} accepted: its owner creates the key with the management code")
+        }
+        Command::Reject { name } => {
+            let i = find(&mut keys, name)?;
+            if keys[i].manage.is_empty() {
+                return Err(format!("{name} was made on the command line: disable or remove it instead"));
+            }
+            keys[i].status = Status::Rejected;
+            keys[i].hash.clear();
+            format!("{name} rejected")
+        }
         Command::Serve => return Err("not a keys command".into()),
     };
     write_keys(path, &keys)?;
@@ -269,6 +368,8 @@ fn edit_keys(path: &Path, cmd: &Command) -> Result<String, String> {
 struct Loaded {
     stamp: Option<(SystemTime, u64)>,
     by_hash: HashMap<String, KeyEntry>,
+    /// Hashes of the management codes of all entries.
+    codes: HashSet<String>,
 }
 
 /// Pushes one key asked for: the running minute and the running day, plus totals for the log.
@@ -290,6 +391,30 @@ pub(crate) struct Gateway {
     keys_file: PathBuf,
     loaded: Mutex<Loaded>,
     usage: Mutex<HashMap<String, Usage>>,
+    /// One edit of the keys file at a time from this process.
+    edit_lock: Mutex<()>,
+    /// The pages where a key is asked for, managed and accepted; none unless configured.
+    panel: Option<panel::Panel>,
+    /// How a client's address reaches the gateway behind its reverse proxy (state.rs
+    /// `client_ip_from`): CHATAPP_TRUSTED_PROXY_HEADER, CHATAPP_TRUSTED_PROXIES.
+    proxy: Proxy,
+}
+
+/// As the settings of the same names of the server.
+#[derive(Default)]
+struct Proxy {
+    header: String,
+    trusted: Vec<crate::state::Cidr>,
+}
+
+impl Proxy {
+    fn from_env() -> Result<Proxy, String> {
+        let mut trusted = Vec::new();
+        for part in env("CHATAPP_TRUSTED_PROXIES").split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            trusted.push(crate::state::Cidr::parse(part).ok_or_else(|| format!("CHATAPP_TRUSTED_PROXIES: {part:?} is not an address or a CIDR block"))?);
+        }
+        Ok(Proxy { header: env("CHATAPP_TRUSTED_PROXY_HEADER"), trusted })
+    }
 }
 
 enum Admit {
@@ -299,13 +424,21 @@ enum Admit {
 }
 
 impl Gateway {
+    #[cfg(test)]
     pub(crate) fn new(fcm: Fcm, voip: Option<Apns>, keys_file: &Path) -> Result<Arc<Gateway>, String> {
+        Gateway::with_panel(fcm, voip, keys_file, None, Proxy::default())
+    }
+
+    fn with_panel(fcm: Fcm, voip: Option<Apns>, keys_file: &Path, panel: Option<panel::Panel>, proxy: Proxy) -> Result<Arc<Gateway>, String> {
         let gw = Gateway {
             fcm,
             voip,
             keys_file: keys_file.to_path_buf(),
-            loaded: Mutex::new(Loaded { stamp: None, by_hash: HashMap::new() }),
+            loaded: Mutex::new(Loaded { stamp: None, by_hash: HashMap::new(), codes: HashSet::new() }),
             usage: Mutex::new(HashMap::new()),
+            edit_lock: Mutex::new(()),
+            panel,
+            proxy,
         };
         // A broken file stops the start; later a broken edit keeps the keys read before it.
         gw.reload(true)?;
@@ -323,17 +456,47 @@ impl Gateway {
         }
         let keys = read_keys(&self.keys_file)?;
         loaded.stamp = stamp;
-        loaded.by_hash = keys.into_iter().map(|k| (k.hash.to_ascii_lowercase(), k)).collect();
+        loaded.codes = keys.iter().filter(|k| !k.manage.is_empty()).map(|k| k.manage.clone()).collect();
+        loaded.by_hash = keys.into_iter().filter(KeyEntry::usable).map(|k| (k.hash.to_ascii_lowercase(), k)).collect();
         Ok(loaded.by_hash.len())
     }
 
-    fn key(&self, presented: &str) -> Option<KeyEntry> {
+    /// Changes the keys file: `f` gets the entries and says whether it changed them.
+    fn edit<R>(&self, f: impl FnOnce(&mut Vec<KeyEntry>) -> (R, bool)) -> Result<R, String> {
+        let _one = self.edit_lock.lock().unwrap();
+        let mut keys = read_keys(&self.keys_file)?;
+        let (out, changed) = f(&mut keys);
+        if changed {
+            write_keys(&self.keys_file, &keys)?;
+        }
+        Ok(out)
+    }
+
+    /// Pushes asked for with this key today.
+    fn used_today(&self, name: &str) -> u32 {
+        let today = unix_now() / 86_400;
+        self.usage.lock().unwrap().get(name).filter(|u| u.day == today).map(|u| u.day_count).unwrap_or(0)
+    }
+
+    /// `reload`, keeping what was read before when the file is broken.
+    fn refresh(&self) {
         if let Err(e) = self.reload(false) {
             warn!(error = %e, "push gateway: keys file not read, keeping the previous keys");
             // Not read again until it changes once more.
             let stamp = std::fs::metadata(&self.keys_file).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
             self.loaded.lock().unwrap().stamp = stamp;
         }
+    }
+
+    /// Whether an entry has the management code with this hash, without reading the keys file
+    /// again unless it changed.
+    fn has_code(&self, manage: &str) -> bool {
+        self.refresh();
+        self.loaded.lock().unwrap().codes.contains(manage)
+    }
+
+    fn key(&self, presented: &str) -> Option<KeyEntry> {
+        self.refresh();
         // The lookup is by the hash of a 256-bit random key: nothing to learn from its timing.
         self.loaded.lock().unwrap().by_hash.get(&key_hash(presented)).cloned()
     }
@@ -394,6 +557,9 @@ struct PushRequest {
     kind: String,
     #[serde(default)]
     call_id: String,
+    /// A message sent without sound (absent from servers that do not know it).
+    #[serde(default)]
+    quiet: bool,
 }
 
 fn answer(status: StatusCode, error: &str) -> Response {
@@ -410,17 +576,45 @@ fn retry_later(status: StatusCode, error: &str, secs: u64) -> Response {
     resp
 }
 
-async fn push(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle(&gw, &headers, &body, false).await
+/// How long a request's body (at most [`MAX_BODY`]) may take to arrive. Only the time to read
+/// the headers is bounded otherwise (see [`serve_connections`]), so without it a client could
+/// hold a connection by sending a body very slowly.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reads the whole body: 413 above [`MAX_BODY`], 408 when it does not arrive within `deadline`.
+async fn read_body(body: Body, deadline: Duration) -> Result<Bytes, Response> {
+    match tokio::time::timeout(deadline, axum::body::to_bytes(body, MAX_BODY)).await {
+        Err(_) => Err(answer(StatusCode::REQUEST_TIMEOUT, "the request body took too long to arrive")),
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) if e.to_string().contains("length limit") => Err(answer(StatusCode::PAYLOAD_TOO_LARGE, "the request body is too large")),
+        Ok(Err(_)) => Err(answer(StatusCode::BAD_REQUEST, "could not read the request body")),
+    }
+}
+
+/// For the routes whose handlers take the body themselves (the pages of panel.rs): the body is
+/// read here, within [`BODY_READ_TIMEOUT`], and handed on whole.
+async fn body_in_time(req: Request, next: axum::middleware::Next) -> Response {
+    let (parts, body) = req.into_parts();
+    match read_body(body, BODY_READ_TIMEOUT).await {
+        Ok(bytes) => next.run(Request::from_parts(parts, Body::from(bytes))).await,
+        Err(resp) => resp,
+    }
+}
+
+async fn push(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    handle(&gw, req, false).await
 }
 
 /// A call for an iPhone, as a VoIP push: "token" is the device's VoIP (PushKit) token.
-async fn push_voip(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle(&gw, &headers, &body, true).await
+async fn push_voip(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    handle(&gw, req, true).await
 }
 
-async fn handle(gw: &Gateway, headers: &HeaderMap, body: &[u8], voip: bool) -> Response {
-    let presented = headers
+async fn handle(gw: &Gateway, req: Request, voip: bool) -> Response {
+    let (parts, body) = req.into_parts();
+    // The key is checked before the body is read: who has no key sends us nothing to wait for.
+    let presented = parts
+        .headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
@@ -436,7 +630,11 @@ async fn handle(gw: &Gateway, headers: &HeaderMap, body: &[u8], voip: bool) -> R
     if voip && gw.voip.is_none() {
         return answer(StatusCode::NOT_IMPLEMENTED, "this gateway sends no VoIP pushes");
     }
-    let Ok(req) = serde_json::from_slice::<PushRequest>(body) else {
+    let body = match read_body(body, BODY_READ_TIMEOUT).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let Ok(req) = serde_json::from_slice::<PushRequest>(&body) else {
         return answer(StatusCode::BAD_REQUEST, "malformed request");
     };
     let token_ok = if voip {
@@ -452,12 +650,12 @@ async fn handle(gw: &Gateway, headers: &HeaderMap, body: &[u8], voip: bool) -> R
         return answer(StatusCode::BAD_REQUEST, "malformed tag");
     }
     let wake = match req.kind.as_str() {
-        "message" if req.call_id.is_empty() => Wake::Message,
+        "message" if req.call_id.is_empty() => Wake::message(req.quiet),
         "call" if valid_call_id(&req.call_id) => Wake::Call { call_id: req.call_id },
         _ => return answer(StatusCode::BAD_REQUEST, "type must be \"message\", or \"call\" with a call_id"),
     };
     // Apple ends VoIP delivery to an app that gets VoIP pushes which are not calls.
-    if voip && wake == Wake::Message {
+    if voip && !matches!(wake, Wake::Call { .. }) {
         return answer(StatusCode::BAD_REQUEST, "a VoIP push is for a call only");
     }
     if let Admit::Limited(secs) = gw.admit(&key, Instant::now(), unix_now() / 86_400) {
@@ -513,7 +711,15 @@ Nothing about the devices is kept.</p>
 <p><a href=\"https://github.com/DialogPM/backend/blob/main/docs/PUSH-GATEWAY.md\">How it works, and how to use it with your server</a></p>
 ";
 
-async fn front_page() -> Response {
+/// Added to the front page when keys can be asked for here.
+const FRONT_PAGE_KEYS: &str = "<p><a href=\"/register\">Ask for a key for your server</a> &middot; <a href=\"/manage\">I have a management code</a></p>
+";
+
+async fn front_page(State(gw): State<Arc<Gateway>>) -> Response {
+    let mut html = FRONT_PAGE.to_string();
+    if gw.panel.is_some() {
+        html += FRONT_PAGE_KEYS;
+    }
     (
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
@@ -523,19 +729,21 @@ async fn front_page() -> Response {
                 HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
             ),
         ],
-        FRONT_PAGE,
+        html,
     )
         .into_response()
 }
 
 pub(crate) fn router(gw: Arc<Gateway>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(front_page))
         .route("/v1/push", post(push))
         .route("/v1/push/voip", post(push_voip))
-        .route("/healthz", get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(gw)
+        .route("/healthz", get(|| async { "ok" }));
+    if gw.panel.is_some() {
+        router = router.merge(panel::routes().layer(axum::middleware::from_fn(body_in_time)));
+    }
+    router.layer(DefaultBodyLimit::max(MAX_BODY)).with_state(gw)
 }
 
 fn env(name: &str) -> String {
@@ -606,6 +814,99 @@ fn apns_from_env() -> Result<Option<Apns>, String> {
     Apns::new(&key, &key_id, &team_id, &topic, sandbox).map(Some)
 }
 
+/// As for the server (main.rs): the time to read a request's headers, which also bounds idle
+/// keep-alive connections.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connections served at once unless CHATAPP_MAX_CONNECTIONS says otherwise. The gateway's
+/// clients are servers, each with a few kept-alive connections.
+const DEFAULT_MAX_CONNECTIONS: usize = 2_000;
+
+/// The HTTP server, with the connection limits of the server's own (main.rs): `header_timeout`
+/// to read a request's headers, 64 KiB of headers, and at most `max_connections` connections
+/// served at once (beyond that, new ones wait in the listen backlog). Request bodies have their
+/// own deadline ([`BODY_READ_TIMEOUT`]). After `shutdown`: stops accepting and waits up to 20 s
+/// for the requests in flight.
+async fn serve_connections(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    max_connections: usize,
+    header_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder;
+    use tower::ServiceExt;
+
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout).max_buf_size(64 << 10).keep_alive(true);
+    builder.http2().timer(TokioTimer::new()).keep_alive_interval(Some(Duration::from_secs(60)));
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    tokio::pin!(shutdown);
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    let mut warned_full: Option<tokio::time::Instant> = None;
+    loop {
+        if slots.available_permits() == 0 && warned_full.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            warn!(max_connections, "connection limit reached; new connections wait");
+            warned_full = Some(tokio::time::Instant::now());
+        }
+        let permit = tokio::select! {
+            p = slots.clone().acquire_owned() => p.expect("connection semaphore is never closed"),
+            _ = &mut shutdown => break,
+        };
+        let (stream, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
+        };
+        let _ = stream.set_nodelay(true);
+        let app = app.clone();
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let svc = {
+            let asked = asked.clone();
+            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                req.extensions_mut().insert(ConnectInfo(peer));
+                asked.store(true, std::sync::atomic::Ordering::Relaxed);
+                app.clone().oneshot(req.map(Body::new))
+            })
+        };
+        let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), svc).into_owned());
+        tokio::spawn(async move {
+            let _permit = permit;
+            tokio::pin!(conn);
+            // The time for the headers starts only once the builder knows the protocol, from
+            // the connection's first bytes: one that sends none (or the start of the HTTP/2
+            // preface and no more) would keep its place for ever. So the first request has to
+            // arrive within that time too.
+            let done = tokio::select! {
+                r = &mut conn => Some(r),
+                _ = tokio::time::sleep(header_timeout) => None,
+            };
+            let done = match done {
+                Some(r) => r,
+                None if asked.load(std::sync::atomic::Ordering::Relaxed) => conn.await,
+                None => {
+                    debug!("connection closed: no request in time");
+                    return;
+                }
+            };
+            if let Err(e) = done {
+                debug!(error = %e, "connection error");
+            }
+        });
+    }
+    drop(listener);
+    if tokio::time::timeout(Duration::from_secs(20), graceful.shutdown()).await.is_err() {
+        warn!("shutdown: in-flight requests did not finish within 20 s");
+    }
+}
+
 async fn serve() -> Result<(), String> {
     init_logging();
     let creds_file = env("CHATAPP_FCM_CREDENTIALS_FILE");
@@ -618,10 +919,16 @@ async fn serve() -> Result<(), String> {
     let voip = apns_from_env()?;
     let voip_topic = voip.as_ref().map(|a| a.topic().to_string()).unwrap_or_default();
     let keys_file = keys_file()?;
-    let gw = Gateway::new(fcm, voip, &keys_file)?;
+    let panel = panel::Panel::from_env()?;
+    let (keys_pages, mail) = (panel.is_some(), panel.as_ref().is_some_and(|p| p.sends_mail()));
+    let gw = Gateway::with_panel(fcm, voip, &keys_file, panel, Proxy::from_env()?)?;
     let listen = Some(env("CHATAPP_LISTEN_ADDR")).filter(|a| !a.is_empty()).unwrap_or_else(|| ":8080".into());
     let addr = crate::listen_addr(&listen);
     let listener = crate::bind(&addr).map_err(|e| format!("listen {addr}: {e}"))?;
+    let max_connections = match env("CHATAPP_MAX_CONNECTIONS") {
+        v if v.is_empty() => DEFAULT_MAX_CONNECTIONS,
+        v => v.parse::<usize>().ok().filter(|n| (16..=1_000_000).contains(n)).ok_or("CHATAPP_MAX_CONNECTIONS: must be a number from 16 to 1000000")?,
+    };
     let totals = {
         let gw = gw.clone();
         tokio::spawn(async move {
@@ -630,6 +937,9 @@ async fn serve() -> Result<(), String> {
             loop {
                 tick.tick().await;
                 gw.log_totals();
+                if let Some(p) = &gw.panel {
+                    p.cleanup();
+                }
             }
         })
     };
@@ -638,11 +948,13 @@ async fn serve() -> Result<(), String> {
     } else {
         info!(topic = %voip_topic, "VoIP call pushes enabled");
     }
+    if keys_pages {
+        info!(mail, "key requests enabled: /register, /manage and /admin");
+    } else {
+        info!("key requests disabled (CHATAPP_PUSH_GATEWAY_ADMIN_TOKEN not set): keys are made on the command line");
+    }
     info!(addr = %listen, project_id = %project, keys = gw.reload(false).unwrap_or(0), "push gateway listening");
-    axum::serve(listener, router(gw.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| format!("serve: {e}"))?;
+    serve_connections(listener, router(gw.clone()), max_connections, HEADER_READ_TIMEOUT, shutdown_signal()).await;
     totals.abort();
     gw.log_totals();
     info!("stopped");
@@ -790,9 +1102,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = router(gw.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        tokio::spawn(serve_connections(listener, app, 64, HEADER_READ_TIMEOUT, std::future::pending()));
         Setup { _dir: dir, keys, url, fcm_seen, apns_seen, gw }
     }
 
@@ -843,6 +1153,8 @@ mod tests {
         let now = crate::now_millis() as u64 / 1000;
         let direct = crate::push::fcm::message_body("device-token-1", "tag1", &Wake::Message, now);
         assert_eq!(pushes[0], direct);
+        client.send("device-token-1", "tag1", &Wake::QuietMessage).await.unwrap();
+        assert_eq!(fcm_pushes(&s)[2], crate::push::fcm::message_body("device-token-1", "tag1", &Wake::QuietMessage, now));
         assert_eq!(pushes[1]["message"]["token"], "device-token-1");
         assert_eq!(pushes[1]["message"]["data"], json!({"type": "call", "call_id": "c-1"}));
         assert_eq!(pushes[1]["message"]["apns"]["payload"]["aps"]["alert"], json!({"loc-key": "INCOMING_CALL"}));
@@ -873,6 +1185,72 @@ mod tests {
         assert_eq!(post(&s, &key2, body).await.0, 204);
         std::fs::write(&s.keys, "{damaged").unwrap();
         assert_eq!(post(&s, &key2, body).await.0, 204);
+    }
+
+    /// What the gateway answers, within `wait`, to `bytes` sent on a connection of their own
+    /// that stays open (empty: nothing yet).
+    async fn answer_to(s: &Setup, bytes: &str, wait: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(s.url.trim_start_matches("http://")).await.unwrap();
+        conn.write_all(bytes.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        match tokio::time::timeout(wait, conn.read(&mut buf)).await {
+            Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            _ => String::new(),
+        }
+    }
+
+    /// Without a known key the gateway answers at once, and does not wait for the body.
+    #[tokio::test]
+    async fn the_key_is_checked_before_the_body_is_read() {
+        let s = setup(vec![(200, "{}")]).await;
+        let key = add(&s, "chris", 100, 100);
+        // A request whose body never arrives whole.
+        let request = |key: &str| format!("POST /v1/push HTTP/1.1\r\nHost: gw\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{");
+        let got = answer_to(&s, &request("dpg_not-a-key"), Duration::from_secs(5)).await;
+        assert!(got.starts_with("HTTP/1.1 401"), "{got}");
+        // With a key, the rest of the body is waited for.
+        assert_eq!(answer_to(&s, &request(&key), Duration::from_millis(300)).await, "");
+        assert!(fcm_pushes(&s).is_empty());
+    }
+
+    /// A body that does not arrive in time, or is larger than any push request, is not waited for.
+    #[tokio::test]
+    async fn bodies_have_a_deadline_and_a_size() {
+        let never = Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(read_body(never, Duration::from_millis(50)).await.unwrap_err().status(), StatusCode::REQUEST_TIMEOUT);
+        let large = Body::from(vec![b'a'; MAX_BODY + 1]);
+        assert_eq!(read_body(large, Duration::from_secs(5)).await.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(read_body(Body::from("{}"), Duration::from_secs(5)).await.unwrap(), "{}");
+    }
+
+    /// At most `max_connections` connections are served at once, and one that sends no request
+    /// is closed after the time allowed for the headers.
+    #[tokio::test]
+    async fn connections_are_limited_in_number_and_time() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/healthz", get(|| async { "ok" }));
+        tokio::spawn(serve_connections(listener, app, 1, Duration::from_millis(800), std::future::pending()));
+        // The only place is taken by a connection that says nothing.
+        let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let get_health = |timeout: Duration| reqwest::Client::new().get(format!("http://{addr}/healthz")).timeout(timeout).send();
+        assert!(get_health(Duration::from_millis(200)).await.is_err(), "a second connection waits");
+        // It is closed when its time for the headers is over, and the next one is served.
+        let mut buf = [0u8; 256];
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match idle.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the idle connection is closed");
+        assert_eq!(get_health(Duration::from_secs(10)).await.unwrap().text().await.unwrap(), "ok");
     }
 
     #[tokio::test]
@@ -1047,4 +1425,289 @@ mod tests {
         assert!(matches!(voip.send(VOIP_TOKEN, "", &Wake::Call { call_id: "c".into() }).await, Err(PushError::Other(_))));
         assert!(fcm_pushes(&s).is_empty());
     }
+    // -----------------------------------------------------------------------------------
+    // The pages for keys (panel.rs)
+
+    const ADMIN: &str = "test-admin-token-of-enough-length";
+
+    async fn setup_panel() -> Setup {
+        let (fcm_base, fcm_seen) = fake(vec![(200, "{}")]).await;
+        let creds = json!({
+            "type": "service_account",
+            "project_id": "dialog-test",
+            "client_email": "push@dialog-test.iam.gserviceaccount.com",
+            "private_key": TEST_KEY,
+            "private_key_id": "kid-1",
+            "token_uri": format!("{fcm_base}/token"),
+        })
+        .to_string();
+        let fcm = Fcm::with_endpoint(creds.as_bytes(), &fcm_base).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys.json");
+        let gw = Gateway::with_panel(fcm, None, &keys, Some(panel::Panel::for_test(ADMIN)), Proxy { header: "x-forwarded-for".into(), trusted: Vec::new() }).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(gw.clone());
+        tokio::spawn(serve_connections(listener, app, 64, HEADER_READ_TIMEOUT, std::future::pending()));
+        Setup { _dir: dir, keys, url, fcm_seen, apns_seen: Arc::new(Mutex::new(Vec::new())), gw }
+    }
+
+    /// Sends a form as a browser does; the status and the page.
+    async fn form(s: &Setup, path: &str, fields: &[(&str, &str)]) -> (u16, String) {
+        form_from(s, "198.51.100.1", path, fields).await
+    }
+
+    /// As the reverse proxy passes on a request of the client at `ip`.
+    async fn form_from(s: &Setup, ip: &str, path: &str, fields: &[(&str, &str)]) -> (u16, String) {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(fields).finish();
+        let resp = reqwest::Client::new()
+            .post(format!("{}{path}", s.url))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-forwarded-for", ip)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    async fn page(s: &Setup, path: &str) -> (u16, String) {
+        let resp = reqwest::get(format!("{}{path}", s.url)).await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    /// The first secret with `prefix` on a page.
+    fn secret(html: &str, prefix: &str) -> Option<String> {
+        let at = html.find(prefix)?;
+        Some(html[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect())
+    }
+
+    async fn ask(s: &Setup, server: &str) -> String {
+        let (status, html) = form(s, "/register", &[("server", server), ("note", "Five friends."), ("contact", "")]).await;
+        assert_eq!(status, 200, "{html}");
+        secret(&html, "dpm_").expect("the management code is shown")
+    }
+
+    const PUSH: &str = r#"{"token":"tok","type":"message"}"#;
+
+    #[tokio::test]
+    async fn without_an_admin_token_there_are_no_key_pages() {
+        let s = setup(vec![]).await;
+        for path in ["/register", "/manage", "/admin"] {
+            assert_eq!(page(&s, path).await.0, 404, "{path}");
+            assert_eq!(form(&s, path, &[("server", "x"), ("note", "y")]).await.0, 404, "{path}");
+        }
+        assert!(!page(&s, "/").await.1.contains("/register"));
+        assert!(read_keys(&s.keys).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_key_is_asked_for_accepted_created_and_replaced() {
+        let s = setup_panel().await;
+        assert!(page(&s, "/").await.1.contains("/register"));
+        assert_eq!(page(&s, "/register").await.0, 200);
+        let code = ask(&s, "https://chat.example.org").await;
+        assert!(code.len() > 40);
+
+        // The file holds what was asked and the code's hash, never the code; no key exists.
+        let text = std::fs::read_to_string(&s.keys).unwrap();
+        assert!(!text.contains(&code) && text.contains(&key_hash(&code)));
+        let keys = read_keys(&s.keys).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!((keys[0].name.as_str(), keys[0].status, keys[0].hash.as_str()), ("chat.example.org", Status::Pending, ""));
+        assert_eq!((keys[0].per_minute, keys[0].per_day), (DEFAULT_PER_MINUTE, DEFAULT_PER_DAY));
+
+        // Before the operator accepts: the owner sees that it waits and cannot create a key.
+        let (status, html) = form(&s, "/manage", &[("code", &code)]).await;
+        assert!(status == 200 && html.contains("Waiting for the operator") && !html.contains("Create my key"), "{html}");
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "key")]).await;
+        assert!(html.contains("not accepted") && secret(&html, KEY_PREFIX).is_none(), "{html}");
+        assert_eq!(read_keys(&s.keys).unwrap()[0].hash, "");
+        // The management code is not a key, and a wrong code opens nothing.
+        assert_eq!(post(&s, &code, PUSH).await.0, 401);
+        let (status, html) = form(&s, "/manage", &[("code", "dpm_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")]).await;
+        assert!(status == 401 && !html.contains("chat.example.org"));
+        assert_eq!(form(&s, "/manage", &[("code", "chat.example.org")]).await.0, 401);
+
+        // The operator: nothing without the token, the request with it.
+        assert_eq!(page(&s, "/admin").await.0, 200);
+        let (status, html) = form(&s, "/admin", &[("token", "wrong-token-wrong-token-wrong")]).await;
+        assert!(status == 401 && !html.contains("chat.example.org"));
+        let (status, html) = form(&s, "/admin", &[("token", ADMIN), ("action", "approve"), ("name", "chat.example.org")]).await;
+        assert_eq!(status, 200, "{html}");
+        assert!(html.contains("chat.example.org accepted"));
+        // A wrong token changes nothing, whatever it asks for.
+        form(&s, "/admin", &[("token", "wrong-token-wrong-token-wrong"), ("action", "remove"), ("name", "chat.example.org")]).await;
+        let keys = read_keys(&s.keys).unwrap();
+        assert_eq!((keys.len(), keys[0].status, keys[0].hash.as_str()), (1, Status::Active, ""));
+
+        // Accepted: the owner creates the key, which is shown once and works.
+        let (_, html) = form(&s, "/manage", &[("code", &code)]).await;
+        assert!(html.contains("Create my key") && secret(&html, KEY_PREFIX).is_none());
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "key")]).await;
+        let key = secret(&html, KEY_PREFIX).expect("the key is shown");
+        assert!(valid_key(&key) && html.contains("CHATAPP_PUSH_GATEWAY_KEY="));
+        let text = std::fs::read_to_string(&s.keys).unwrap();
+        assert!(!text.contains(&key) && text.contains(&key_hash(&key)));
+        assert_eq!(post(&s, &key, PUSH).await.0, 204);
+        let (_, html) = form(&s, "/manage", &[("code", &code)]).await;
+        assert!(html.contains("Replace my key") && secret(&html, KEY_PREFIX).is_none(), "the key is not shown again");
+
+        // Replaced: the old key stops at once.
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "key")]).await;
+        let key2 = secret(&html, KEY_PREFIX).unwrap();
+        assert_ne!(key, key2);
+        assert_eq!(post(&s, &key, PUSH).await.0, 401);
+        assert_eq!(post(&s, &key2, PUSH).await.0, 204);
+
+        // Turned off by the operator: no pushes, and no way around it with a new key.
+        form(&s, "/admin", &[("token", ADMIN), ("action", "disable"), ("name", "chat.example.org")]).await;
+        assert_eq!(post(&s, &key2, PUSH).await.0, 403);
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "key")]).await;
+        assert!(html.contains("turned this key off") && secret(&html, KEY_PREFIX).is_none());
+        assert_eq!(post(&s, &key2, PUSH).await.0, 403);
+        form(&s, "/admin", &[("token", ADMIN), ("action", "enable"), ("name", "chat.example.org")]).await;
+        assert_eq!(post(&s, &key2, PUSH).await.0, 204);
+
+        // The quota is the operator's.
+        let quota = [("token", ADMIN), ("action", "quota"), ("name", "chat.example.org"), ("per_minute", "7"), ("per_day", "0")];
+        assert!(form(&s, "/admin", &quota).await.1.contains("A quota is a number"));
+        let quota = [("token", ADMIN), ("action", "quota"), ("name", "chat.example.org"), ("per_minute", "7"), ("per_day", "70")];
+        form(&s, "/admin", &quota).await;
+        let k = read_keys(&s.keys).unwrap().remove(0);
+        assert_eq!((k.per_minute, k.per_day), (7, 70));
+
+        // Refused after all: the key is gone, and the owner cannot make another.
+        form(&s, "/admin", &[("token", ADMIN), ("action", "reject"), ("name", "chat.example.org")]).await;
+        assert_eq!(post(&s, &key2, PUSH).await.0, 401);
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "key")]).await;
+        assert!(html.contains("did not accept") && secret(&html, KEY_PREFIX).is_none());
+
+        // The owner ends the entry: only with the box ticked.
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "delete")]).await;
+        assert!(html.contains("Tick the box"));
+        assert_eq!(read_keys(&s.keys).unwrap().len(), 1);
+        let (_, html) = form(&s, "/manage", &[("code", &code), ("action", "delete"), ("confirm", "yes")]).await;
+        assert!(html.contains("Your entry is gone"));
+        assert!(read_keys(&s.keys).unwrap().is_empty());
+        assert_eq!(form(&s, "/manage", &[("code", &code)]).await.0, 401);
+        assert_eq!(fcm_pushes(&s).len(), 3, "only the pushes of a working key reached the provider");
+    }
+
+    #[tokio::test]
+    async fn what_people_write_is_shown_as_text_and_requests_are_limited() {
+        let s = setup_panel().await;
+        let (status, html) =
+            form(&s, "/register", &[("server", "<script>alert(1)</script>"), ("note", "<b>hi</b> & \"bye\""), ("contact", "<i>me</i>")]).await;
+        assert_eq!(status, 200);
+        assert!(!html.contains("<script>"));
+        let (_, html) = form(&s, "/admin", &[("token", ADMIN)]).await;
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && html.contains("&lt;b&gt;hi&lt;/b&gt; &amp; &quot;bye&quot;"));
+        assert!(html.contains("&lt;i&gt;me&lt;/i&gt;") && !html.contains("<script>") && !html.contains("<b>hi"));
+        assert!(html.contains("Waiting for you (1)"));
+
+        // Missing or oversized fields, and a filled trap, make no entry.
+        assert_eq!(form(&s, "/register", &[("server", ""), ("note", "x")]).await.0, 400);
+        assert_eq!(form(&s, "/register", &[("server", "x"), ("note", "")]).await.0, 400);
+        let long = "x".repeat(81);
+        assert_eq!(form(&s, "/register", &[("server", long.as_str()), ("note", "x")]).await.0, 400);
+        assert_eq!(form(&s, "/register", &[("server", "x"), ("note", "y"), ("website", "http://spam")]).await.0, 429);
+        assert_eq!(read_keys(&s.keys).unwrap().len(), 1);
+
+        // Two servers of the same name get two entries, each with a code of its own.
+        let (a, b) = (ask(&s, "chat.example.org").await, ask(&s, "chat.example.org").await);
+        assert_ne!(a, b);
+        let names: Vec<String> = read_keys(&s.keys).unwrap().into_iter().map(|k| k.name).collect();
+        assert_eq!(names, ["script-alert-1", "chat.example.org", "chat.example.org-2"]);
+        form(&s, "/admin", &[("token", ADMIN), ("action", "approve"), ("name", "chat.example.org-2")]).await;
+        assert!(form(&s, "/manage", &[("code", &a)]).await.1.contains("Waiting for the operator"));
+        assert!(form(&s, "/manage", &[("code", &b)]).await.1.contains("Create my key"));
+
+        // Five requests an hour from everyone together; the sixth waits.
+        ask(&s, "four.example").await;
+        ask(&s, "five.example").await;
+        let (status, html) = form(&s, "/register", &[("server", "six.example"), ("note", "x")]).await;
+        assert!(status == 429 && html.contains("Too many requests"), "{html}");
+        assert_eq!(read_keys(&s.keys).unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn wrong_admin_tokens_are_slowed_down() {
+        let s = setup_panel().await;
+        for _ in 0..10 {
+            assert_eq!(form(&s, "/admin", &[("token", "wrong-token-wrong-token-wrong")]).await.0, 401);
+        }
+        assert_eq!(form(&s, "/admin", &[("token", "wrong-token-wrong-token-wrong")]).await.0, 429);
+        // Another address has a budget of its own, and the operator is never locked out: the
+        // token is too long to be found by trying.
+        assert_eq!(form_from(&s, "203.0.113.9", "/admin", &[("token", "wrong-token-wrong-token-wrong")]).await.0, 401);
+        assert_eq!(form(&s, "/admin", &[("token", ADMIN)]).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn management_codes_are_limited_per_address_and_per_code() {
+        let s = setup_panel().await;
+        let code = ask(&s, "chat.example.org").await;
+        for _ in 0..20 {
+            assert_eq!(form(&s, "/manage", &[("code", "dpm_unknown")]).await.0, 401);
+        }
+        assert_eq!(form(&s, "/manage", &[("code", "dpm_unknown")]).await.0, 429);
+        assert_eq!(form_from(&s, "203.0.113.9", "/manage", &[("code", "dpm_unknown")]).await.0, 401);
+        // A right code still opens its entry, up to its own limit.
+        for _ in 0..30 {
+            assert_eq!(form(&s, "/manage", &[("code", &code)]).await.0, 200);
+        }
+        assert_eq!(form(&s, "/manage", &[("code", &code)]).await.0, 429);
+    }
+
+    #[tokio::test]
+    async fn one_address_does_not_use_up_the_requests_of_others() {
+        let s = setup_panel().await;
+        let from = |ip: &'static str| form_from(&s, ip, "/register", &[("server", "x"), ("note", "y"), ("contact", "")]);
+        for _ in 0..5 {
+            assert_eq!(from("203.0.113.1").await.0, 200);
+        }
+        assert_eq!(from("203.0.113.1").await.0, 429);
+        assert_eq!(from("203.0.113.2").await.0, 200);
+    }
+
+    #[test]
+    fn requests_on_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let made = extract_key(&edit_keys(&path, &Command::Add { name: "chris".into(), per_minute: 1, per_day: 1 }).unwrap());
+        let mut keys = read_keys(&path).unwrap();
+        keys.push(KeyEntry {
+            name: "asked".into(),
+            per_minute: 1,
+            per_day: 1,
+            status: Status::Pending,
+            manage: key_hash("dpm_code"),
+            server: "chat.example.org".into(),
+            ..KeyEntry::default()
+        });
+        write_keys(&path, &keys).unwrap();
+        // A key made before the pages existed reads as before, and is written as before.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\"status\"").count(), 1);
+        assert!(text.contains(&key_hash(&made)));
+        let list = edit_keys(&path, &Command::List).unwrap();
+        assert!(list.contains("pending") && list.contains("active"));
+        assert_eq!(parse(&args("push-gateway keys approve asked")).unwrap(), Some(Command::Approve { name: "asked".into() }));
+        assert_eq!(parse(&args("push-gateway keys reject asked")).unwrap(), Some(Command::Reject { name: "asked".into() }));
+        edit_keys(&path, &Command::Approve { name: "asked".into() }).unwrap();
+        assert!(edit_keys(&path, &Command::List).unwrap().contains("accepted, no key yet"));
+        assert!(edit_keys(&path, &Command::Approve { name: "asked".into() }).is_err());
+        edit_keys(&path, &Command::Reject { name: "asked".into() }).unwrap();
+        assert!(edit_keys(&path, &Command::List).unwrap().contains("rejected"));
+        // A key made on the command line has no owner to hand it back to.
+        assert!(edit_keys(&path, &Command::Reject { name: "chris".into() }).is_err());
+        // A file with a key on an entry that is not accepted, or an entry nobody can use, is refused.
+        let h = key_hash("x");
+        std::fs::write(&path, format!(r#"[{{"name":"a","hash":"{h}","per_minute":1,"per_day":1,"status":"pending","manage":"{h}"}}]"#)).unwrap();
+        assert!(read_keys(&path).is_err());
+        std::fs::write(&path, r#"[{"name":"a","per_minute":1,"per_day":1}]"#).unwrap();
+        assert!(read_keys(&path).is_err());
+    }
+
 }

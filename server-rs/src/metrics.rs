@@ -3,12 +3,12 @@
 //! `daily_stats` table. Only numbers: nothing here says who did what, and no IP addresses.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use sqlx::MySqlPool;
 
-const DAY_MS: i64 = 86_400_000;
+pub const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 
 /// Unix ms when the server started (set by `init`).
@@ -45,8 +45,19 @@ pub fn get(c: &AtomicU64) -> u64 {
 static RATE_LIMITED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 const MAX_BUCKETS: usize = 64;
 
+/// Limits no ordinary use of the apps reaches: too many phone numbers looked up in a day, group
+/// messages to too many strangers, two-step codes tried all day, guessed bot tokens, forged
+/// admin requests.
+const ABUSE_BUCKETS: [&str; 5] = ["dir-phone-hashes", "groupv2-strangers", "totp-day", "bot-token", "admin_auth"];
+/// How many times one of them was reached, or registration was made harder because of a surge
+/// (adaptive_pow.rs). Read by admin/push.rs.
+pub static ABUSE_SIGNALS: AtomicU64 = AtomicU64::new(0);
+
 pub fn rate_limited(key: &str) {
     let bucket = key.split(':').next().unwrap_or("");
+    if ABUSE_BUCKETS.contains(&bucket) {
+        inc(&ABUSE_SIGNALS);
+    }
     let bucket = if !bucket.is_empty() && bucket.len() <= 32 && bucket.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         bucket
     } else {
@@ -65,6 +76,33 @@ pub fn rate_limited(key: &str) {
 pub fn rate_limited_snapshot() -> BTreeMap<String, u64> {
     RATE_LIMITED.lock().unwrap().clone()
 }
+
+/// Failures of a provider with no success in between.
+pub struct Streak(AtomicU32);
+
+impl Streak {
+    pub const fn new() -> Streak {
+        Streak(AtomicU32::new(0))
+    }
+
+    pub fn ok(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    pub fn failed(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether there were `n` of them; then they count from the beginning again.
+    pub fn reached(&self, n: u32) -> bool {
+        self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v >= n).then_some(0)).is_ok()
+    }
+}
+
+/// Wake-ups of the messenger the provider did not take (a token it no longer knows is not one).
+pub static PUSH_FAILURE_STREAK: Streak = Streak::new();
+/// Verification messages the SMS provider did not take.
+pub static SMS_FAILURE_STREAK: Streak = Streak::new();
 
 // --- rolling 24-hour counters ------------------------------------------------------------------
 
@@ -151,8 +189,12 @@ pub const BOT_STARTS: &str = "bot_starts";
 pub const BOTS_SENDING: &str = "bots_sending";
 /// Distinct accounts that wrote to a bot, pressed a bot's button or started one that day.
 pub const BOT_USERS: &str = "bot_users";
-pub const DAILY_METRICS: [&str; 19] = [
+/// Accounts their owner deleted from the app (`DELETE /v1/account`). Not the ones the operator
+/// deleted, nor those removed for inactivity.
+pub const ACCOUNTS_DELETED_SELF: &str = "accounts_deleted_self";
+pub const DAILY_METRICS: [&str; 20] = [
     REGISTRATIONS,
+    ACCOUNTS_DELETED_SELF,
     NEW_DEVICES,
     ENVELOPES_SENT,
     ATTACHMENTS_UPLOADED,
@@ -330,6 +372,55 @@ pub fn call_rating(video: bool, system: &'static str, version: Option<&str>, sta
     }
 }
 
+/// `cs:<kind><stars>:<what>:<range>`: technical statistics sent with ratings (opt-in), counted
+/// per range only: `n` (ratings with statistics), `rtt` (median round trip, ms: 50, 100, 200,
+/// 400, 800, more), `jit` (median jitter, ms: 10, 30, 60, 120, more), `loss` (90th percentile
+/// loss, %: 0.5, 2, 5, 10, more), `frz` (video freezes: 0, 1, 5, 20, more), `dur` (seconds: 60,
+/// 300, 1800, more), `rly` (relayed: y / n), `ac` / `vc` (codec) and `end` (local, remote,
+/// dropped, failed).
+pub const CALL_STATS: &str = "cs:";
+
+/// The upper bound of the range `v` falls in, or "more".
+fn stats_range(v: f64, bounds: &[f64]) -> String {
+    bounds.iter().find(|b| v <= **b).map_or_else(|| "more".to_string(), |b| b.to_string())
+}
+
+/// Counts the statistics sent with one rating (already checked, see api/calls.rs CallStats).
+pub fn call_stats(
+    video: bool,
+    stars: u8,
+    st: &crate::api::calls::CallStats,
+    audio_codec: Option<&'static str>,
+    video_codec: Option<&'static str>,
+    end: Option<&'static str>,
+) {
+    let kind = if video { 'v' } else { 'a' };
+    let p = format!("{CALL_STATS}{kind}{stars}:");
+    bump_named(format!("{p}n"));
+    let ranges: [(&str, Option<f64>, &[f64]); 6] = [
+        ("rtt", st.rtt_p50, &[50.0, 100.0, 200.0, 400.0, 800.0]),
+        ("jit", st.jitter_p50, &[10.0, 30.0, 60.0, 120.0]),
+        ("loss", st.loss_p90, &[0.5, 2.0, 5.0, 10.0]),
+        ("frz", st.freezes, &[0.0, 1.0, 5.0, 20.0]),
+        ("dur", st.duration_s, &[60.0, 300.0, 1800.0]),
+        // How low the video we sent went (0: never reduced).
+        ("vstep", st.video_step_max, &[0.0, 1.0, 2.0]),
+    ];
+    for (what, v, bounds) in ranges {
+        if let Some(v) = v {
+            bump_named(format!("{p}{what}:{}", stats_range(v, bounds)));
+        }
+    }
+    if let Some(r) = st.relayed {
+        bump_named(format!("{p}rly:{}", if r { 'y' } else { 'n' }));
+    }
+    for (what, v) in [("ac", audio_codec), ("vc", video_codec), ("end", end)] {
+        if let Some(v) = v {
+            bump_named(format!("{p}{what}:{v}"));
+        }
+    }
+}
+
 /// Today's call sessions per account, in memory only: (day, keyed hash of the account ->
 /// sessions). The hash key is random at each start and the map is dropped at the end of the
 /// day, so nothing here can be read back as an account; a restart forgets it (an account may
@@ -363,6 +454,63 @@ fn call_session_at(today: &mut (i64, BTreeMap<u64, i64>), account_hash: u64, day
     let count = today.1.entry(account_hash).or_default();
     *count += 1;
     (*count == 1, *count)
+}
+
+// --- direct file transfers --------------------------------------------------------------------
+//
+// Files sent from one device straight to another never reach the server. What the sending
+// app reports (`POST /v1/transfers/report`) is counted per day: which account sent, to whom,
+// which files and how large exactly are never written anywhere.
+
+/// `ft:<event>:<system>`: transfers by what happened and the sender's system.
+pub const TRANSFER: &str = "ft:";
+/// `fz:<event>:<size>`: the same for `offered` and `done`, by the transfer's total size.
+pub const TRANSFER_SIZE: &str = "fz:";
+/// Distinct accounts that offered files on the day.
+pub const TRANSFER_ACCOUNTS: &str = "ft_accounts";
+/// What an app can report about a transfer it offered.
+pub const TRANSFER_EVENTS: [&str; 6] = ["offered", "accepted", "done", "declined", "cancelled", "failed"];
+/// Ranges of a transfer's total size: up to 10 MB, 100 MB, 1 GB, and more.
+pub const TRANSFER_SIZES: [&str; 4] = ["10mb", "100mb", "1gb", "more"];
+
+/// Today's accounts that offered files, in memory only: (day, keyed hashes). Like the call
+/// sessions above: the key is random at each start and the set is dropped with the day.
+static TRANSFER_ACCOUNTS_TODAY: Mutex<(i64, std::collections::BTreeSet<u64>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+
+/// The range `bytes` falls in (one of TRANSFER_SIZES).
+pub fn transfer_size(bytes: u64) -> &'static str {
+    const MB: u64 = 1 << 20;
+    match bytes {
+        b if b <= 10 * MB => "10mb",
+        b if b <= 100 * MB => "100mb",
+        b if b <= 1024 * MB => "1gb",
+        _ => "more",
+    }
+}
+
+/// Whether `hash` is new on `day` in `today` (which is emptied when the day changes).
+fn first_transfer_today(today: &mut (i64, std::collections::BTreeSet<u64>), hash: u64, day: i64) -> bool {
+    if today.0 != day {
+        *today = (day, Default::default());
+    }
+    today.1.insert(hash)
+}
+
+/// Counts one report about a direct transfer: `event` is one of TRANSFER_EVENTS.
+pub fn transfer_report(account: &str, event: &'static str, system: &'static str, size: Option<u64>) {
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    bump_named(format!("{TRANSFER}{event}:{system}"));
+    if let (Some(size), "offered" | "done") = (size, event) {
+        bump_named(format!("{TRANSFER_SIZE}{event}:{}", transfer_size(size)));
+    }
+    if event == "offered" {
+        let hash = KEY.get_or_init(Default::default).hash_one(account);
+        let day = crate::now_millis().div_euclid(DAY_MS);
+        if first_transfer_today(&mut TRANSFER_ACCOUNTS_TODAY.lock().unwrap(), hash, day) {
+            bump_named(TRANSFER_ACCOUNTS.to_string());
+        }
+    }
 }
 
 /// How long a call id is remembered, so that an offer sent again (several devices, a retry
@@ -567,11 +715,11 @@ mod tests {
     #[test]
     fn distinct_ids_count_once_a_day() {
         let mut seen = (0, Default::default());
-        assert!(first_today(&mut seen, 7, 200));
-        assert!(!first_today(&mut seen, 7, 200), "the same bot or account again");
-        assert!(first_today(&mut seen, 8, 200));
+        assert!(first_transfer_today(&mut seen, 7, 200));
+        assert!(!first_transfer_today(&mut seen, 7, 200), "the same bot or account again");
+        assert!(first_transfer_today(&mut seen, 8, 200));
         // The next day starts empty.
-        assert!(first_today(&mut seen, 7, 201));
+        assert!(first_transfer_today(&mut seen, 7, 201));
         assert_eq!(seen.1.len(), 1);
         // The hash is keyed: stable within a run, and not the id itself.
         assert_eq!(private_hash("bot-a"), private_hash("bot-a"));
@@ -630,5 +778,142 @@ mod tests {
         for bad in ["", "1", "1.2.3.4", "1.2.x", "1..2", "1234.1", "1.2:5", "0.2.18-beta"] {
             assert_eq!(rating_version(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn transfers_are_counted_by_size_range_and_once_per_account() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(transfer_size(0), "10mb");
+        assert_eq!(transfer_size(10 * MB), "10mb");
+        assert_eq!(transfer_size(10 * MB + 1), "100mb");
+        assert_eq!(transfer_size(1024 * MB), "1gb");
+        assert_eq!(transfer_size(u64::MAX), "more");
+        assert!(TRANSFER_SIZES.contains(&transfer_size(5 * 1024 * MB)));
+        let mut today = (0, Default::default());
+        assert!(first_transfer_today(&mut today, 7, 100));
+        assert!(!first_transfer_today(&mut today, 7, 100), "the same account again that day");
+        assert!(first_transfer_today(&mut today, 8, 100));
+        assert!(first_transfer_today(&mut today, 7, 101), "a new day starts empty");
+        assert_eq!(today.1.len(), 1);
+        // The longest name fits the column (VARCHAR(32)).
+        assert!(format!("{TRANSFER}cancelled:android").len() <= 32 && format!("{TRANSFER_SIZE}offered:100mb").len() <= 32);
+    }
+}
+
+// --- processor use -----------------------------------------------------------------------------
+
+/// How much of the machine's processor time was used over the last sample interval, in
+/// hundredths of a percent of all its cores together: by everything on the machine, and by
+/// this process alone. `u64::MAX` until two samples exist (and on systems without /proc).
+static CPU_MACHINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static CPU_PROCESS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn cpu_value(v: &AtomicU64) -> Option<f64> {
+    match v.load(Ordering::Relaxed) {
+        u64::MAX => None,
+        n => Some(n as f64 / 100.0),
+    }
+}
+
+/// Percent of the whole machine's processor time in use (0 to 100), as last sampled.
+pub fn cpu_percent() -> Option<f64> {
+    cpu_value(&CPU_MACHINE)
+}
+
+/// The share of it used by this server process.
+pub fn process_cpu_percent() -> Option<f64> {
+    cpu_value(&CPU_PROCESS)
+}
+
+/// One reading of the processor counters, all in the kernel's clock ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CpuSample {
+    /// Every core's time added up, whatever it was spent on.
+    total: u64,
+    /// The part of it spent idle or waiting for a disk.
+    idle: u64,
+    /// This process, in user and kernel mode.
+    process: u64,
+}
+
+/// The first line of /proc/stat: `cpu user nice system idle iowait irq softirq steal ...`.
+/// Guest time is already counted in user and nice, so it is left out.
+fn parse_proc_stat(stat: &str) -> Option<(u64, u64)> {
+    let mut fields = stat.lines().next()?.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let v: Vec<u64> = fields.take(8).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    if v.len() < 5 {
+        return None;
+    }
+    Some((v.iter().sum(), v[3] + v[4]))
+}
+
+/// utime + stime of /proc/self/stat (fields 14 and 15). The second field is the program's
+/// name in parentheses and may hold spaces, so the count starts after its closing one.
+fn parse_proc_self_stat(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
+fn read_cpu_sample() -> Option<CpuSample> {
+    let (total, idle) = parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)?;
+    let process = parse_proc_self_stat(&std::fs::read_to_string("/proc/self/stat").ok()?)?;
+    Some(CpuSample { total, idle, process })
+}
+
+/// (machine, process) in hundredths of a percent between two samples.
+fn cpu_between(a: CpuSample, b: CpuSample) -> Option<(u64, u64)> {
+    let total = b.total.checked_sub(a.total).filter(|t| *t > 0)?;
+    let busy = total.saturating_sub(b.idle.saturating_sub(a.idle));
+    let process = b.process.saturating_sub(a.process).min(total);
+    Some((busy * 10_000 / total, process * 10_000 / total))
+}
+
+/// Samples the processor counters every `every`, so the admin overview shows what was used
+/// over that interval and not the load average (which counts what waits, for disks too).
+/// Returns at once where /proc has no such counters.
+pub async fn run_cpu_sampler(every: std::time::Duration) {
+    let Some(mut last) = read_cpu_sample() else { return };
+    let mut tick = tokio::time::interval(every);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let Some(now) = read_cpu_sample() else { continue };
+        if let Some((machine, process)) = cpu_between(last, now) {
+            CPU_MACHINE.store(machine, Ordering::Relaxed);
+            CPU_PROCESS.store(process, Ordering::Relaxed);
+        }
+        last = now;
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+
+    #[test]
+    fn the_counters_are_read_from_proc() {
+        let stat = "cpu  100 5 50 800 20 3 2 20 7 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
+        assert_eq!(parse_proc_stat(stat), Some((1000, 820)));
+        assert_eq!(parse_proc_stat("intr 5 6"), None);
+        // A program name with spaces and a parenthesis in it.
+        let own = "44732 (chat) server) S 1 44732 44732 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 9 0 1 2 3";
+        assert_eq!(parse_proc_self_stat(own), Some(300));
+    }
+
+    #[test]
+    fn use_is_a_share_of_all_cores() {
+        let a = CpuSample { total: 1000, idle: 820, process: 300 };
+        // 2000 ticks later: 1900 of them idle, 10 of them ours.
+        let b = CpuSample { total: 3000, idle: 2720, process: 310 };
+        assert_eq!(cpu_between(a, b), Some((500, 50)));
+        // No time passed, or the counters went back: nothing to say.
+        assert_eq!(cpu_between(a, a), None);
+        assert_eq!(cpu_between(b, a), None);
     }
 }

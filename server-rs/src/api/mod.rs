@@ -8,12 +8,14 @@
 //! * Replies: `reply(StatusCode::OK, value)` or `no_content()`.
 
 pub mod accounts;
+pub mod attachment_uploads;
 pub mod attachments;
 pub mod bots;
 pub mod calls;
 pub mod cors;
 pub mod devices;
 pub mod directory;
+pub mod fresh_auth;
 pub mod group_bans;
 pub mod groups;
 pub mod groups_v2;
@@ -29,6 +31,7 @@ pub mod push;
 pub mod sealed;
 pub mod security;
 pub mod totp;
+pub mod transfers;
 pub mod username;
 pub mod vault;
 pub mod zk;
@@ -93,10 +96,12 @@ pub fn router(st: AppState) -> Router {
             "/v1/auth/recover/challenge",
             post(accounts::recover_challenge),
         )
+        .route("/v1/auth/recover/box", post(accounts::recover_box))
         .route("/v1/auth/recover", post(accounts::recover))
         // Recovery with a passkey (optional).
         .route("/v1/auth/passkey/challenge", post(passkeys::challenge))
         .route("/v1/auth/passkey", post(passkeys::assert))
+        .route("/v1/auth/passkey/device", post(passkeys::add_device))
         .route("/v1/account/passkeys", get(passkeys::list).post(passkeys::add))
         .route("/v1/account/passkeys/{id}", delete(passkeys::remove))
         .route("/v1/auth/link", post(provisioning::link_device))
@@ -139,6 +144,7 @@ pub fn router(st: AppState) -> Router {
             "/v1/account/login-requests/{id}",
             post(security::answer_login_request),
         )
+        .route("/v1/account/fresh-auth", put(fresh_auth::set))
         // Abuse reports.
         .route("/v1/report", post(security::report_spam))
         .route("/v1/account/totp/setup", post(totp::setup))
@@ -153,7 +159,7 @@ pub fn router(st: AppState) -> Router {
         // rejected as an invalid id).
         .route(
             "/v1/devices/current",
-            put(devices::rename_device).delete(|st, p| devices::delete_device(st, p, axum::extract::Path("current".to_string()))),
+            put(devices::rename_device).delete(|st, p, body| devices::delete_device(st, p, axum::extract::Path("current".to_string()), body)),
         )
         .route(
             "/v1/devices/current/push",
@@ -195,6 +201,8 @@ pub fn router(st: AppState) -> Router {
         // WebSocket.
         .route("/v1/ws", get(messages::websocket))
         .route("/v1/notices", get(operator::notices))
+        .route("/v1/notices/read", post(operator::notices_read))
+        .route("/v1/notices/{id}/media", get(operator::notice_media))
         // Bots (section 22): the owner's bots, talking to a bot, and the Bot API.
         .route("/v1/bots", post(bots::create).get(bots::list))
         .route("/v1/bots/username/{username}", get(bots::by_username))
@@ -258,12 +266,19 @@ pub fn router(st: AppState) -> Router {
         // Voice calls.
         .route("/v1/calls/ice", get(calls::ice_servers))
         .route("/v1/calls/feedback", post(calls::feedback))
+        .route("/v1/transfers/report", post(transfers::report))
+        .route("/v1/calls/sfu", post(calls::sfu_token))
         // Attachments.
         .route("/v1/attachments", post(attachments::create))
         .route(
             "/v1/attachments/{id}",
             put(attachments::upload).get(attachments::download),
         )
+        .route(
+            "/v1/attachments/{id}/upload",
+            get(attachment_uploads::status).put(attachment_uploads::piece).delete(attachment_uploads::cancel),
+        )
+        .route("/v1/attachments/{id}/upload/complete", post(attachment_uploads::complete))
         // Vault.
         .route(
             "/v1/vault/records",
@@ -366,6 +381,7 @@ async fn retry_deadlocks(req: axum::extract::Request, next: axum::middleware::Ne
     // Registration consumes its proof-of-work challenge; login polls are long and idempotent.
     let single_use = path == "/v1/auth/recover"
         || path == "/v1/auth/link"
+        || path == "/v1/auth/passkey/device"
         || path == "/v1/accounts"
         || path == "/v1/auth/login/poll";
     // Admin requests carry a single-use nonce: a re-run would be rejected as a replay.
@@ -456,10 +472,27 @@ async fn info(State(st): State<AppState>) -> Response {
         "registration_enabled": s.registration_enabled,
         "phone_verification_enabled": st.sms.is_some(),
         "max_attachment_bytes": s.attachment_max_bytes,
+        // POST /v1/attachments takes "resumable" (api/attachment_uploads.rs). Apps treat a
+        // missing key as false and send the attachment in one piece.
+        "attachment_resumable": true,
         "max_devices": s.max_devices,
         "push_enabled": st.push.enabled(),
         "voip_push_enabled": st.push.voip_enabled(),
         "turn_enabled": !st.cfg.turn_urls.is_empty(),
+        // A media server for group calls beyond the peer-to-peer limit (POST /v1/calls/sfu):
+        // configured, and large calls turned on by the admin (off by default).
+        "sfu_enabled": s.large_calls(&st.cfg),
+        // Admin setting: the apps send the calls with people who are not contacts through
+        // the relay only (a stranger does not learn a user's IP address). Off by default;
+        // apps treat a missing key as off.
+        "calls_relay_strangers": s.calls_relay_strangers,
+        // Admin setting: whether the users' own "relay only" choice counts for calls ("user",
+        // the default), is ignored in favour of the direct path ("direct"), or every call is
+        // relayed ("relay"). Apps treat a missing key or an unknown value as "user".
+        "calls_relay_policy": s.calls_relay_policy.as_str(),
+        // Admin settings: the defaults of the apps' per-device settings, which an app follows
+        // until its user chooses for themself. Always present.
+        "defaults": s.app_defaults_json(),
         // Clients pin this key and check sender certificates of sealed messages against it.
         "sealed_sender_trust_root": crate::validate::b64::encode(&st.sealed.trust_root_serialized()),
         // Clients pin these and verify the zkgroup credentials the server issues.
@@ -475,6 +508,11 @@ async fn info(State(st): State<AppState>) -> Response {
     if let Some(admin) = st.admin.as_ref() {
         let keys: Vec<String> = admin.verifier.keys().iter().map(|k| crate::validate::b64::encode(k)).collect();
         body["operator_keys"] = keys.into();
+        // Admin requests may be signed for this server only (admin/auth.rs). Absent when the
+        // server does not know its own address.
+        if admin.verifier.knows_origin() {
+            body["admin_signature_version"] = 2.into();
+        }
     }
     // The app versions the operator announces (admin settings): an app older than "latest"
     // offers its update, one older than "min" requires it. Absent when nothing is announced.

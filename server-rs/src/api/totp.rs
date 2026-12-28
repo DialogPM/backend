@@ -19,7 +19,7 @@ use crate::db::RowExt;
 use crate::error::{bad_request, conflict, internal_from, ApiError, ApiResult};
 use crate::state::AppState;
 use crate::totp;
-use crate::validate::{parse_json, MAX_JSON_BODY};
+use crate::validate::{b64, parse_json, MAX_JSON_BODY};
 
 const NONCE_LEN: usize = 12;
 
@@ -157,9 +157,18 @@ struct CodeRequest {
     code: String,
 }
 
+#[derive(Deserialize)]
+struct EnableRequest {
+    #[serde(default)]
+    code: String,
+    #[serde(default, with = "b64")]
+    auth_key: Vec<u8>,
+}
+
 /// POST /v1/account/totp/enable {code}: confirms the pending secret.
 pub async fn enable(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
-    let req: CodeRequest = parse_json(body, MAX_JSON_BODY).await?;
+    let req: EnableRequest = parse_json(body, MAX_JSON_BODY).await?;
+    super::fresh_auth::check(&st, &p.account, &req.auth_key).await?;
     totp_rate_limit(&st, &p.account)?;
     // Row locked from the read to the update: a concurrent setup cannot replace the pending
     // secret in between, and the secret enabled is the one the code was checked against.

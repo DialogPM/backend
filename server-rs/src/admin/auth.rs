@@ -8,6 +8,17 @@
 //! "dialog-admin-v1\n" + METHOD + "\n" + PATH_WITH_QUERY + "\n" + TIMESTAMP + "\n" + NONCE + "\n" + hex(sha256(body))
 //! ```
 //!
+//! With `X-Admin-Signature-Version: 2` the string names the server the request is for, so that
+//! another server that lists the same key does not accept it:
+//!
+//! ```text
+//! "dialog-admin-v2\n" + ORIGIN + "\n" + METHOD + "\n" + ... as above
+//! ```
+//!
+//! ORIGIN is the scheme, host and port the client connects to ("https://chat.example.com"); the
+//! server compares it with its own (CHATAPP_PUBLIC_ORIGIN). Without the header the first form is
+//! expected, unless CHATAPP_ADMIN_REQUIRE_ORIGIN refuses it.
+//!
 //! A request is accepted when the key is listed, the timestamp is within 60 s of the server
 //! clock, the signature verifies (strict RFC 8032 verification), and the nonce was not used
 //! with that key in the last 5 minutes.
@@ -26,6 +37,8 @@ pub const HEADER_KEY: &str = "x-admin-key";
 pub const HEADER_TIMESTAMP: &str = "x-admin-timestamp";
 pub const HEADER_NONCE: &str = "x-admin-nonce";
 pub const HEADER_SIGNATURE: &str = "x-admin-signature";
+pub const HEADER_VERSION: &str = "x-admin-signature-version";
+pub const CONTEXT_V2: &str = "dialog-admin-v2";
 /// Largest accepted clock difference.
 pub const MAX_SKEW_MS: i64 = 60_000;
 /// How long a used nonce is remembered (longer than the timestamp window, so a captured
@@ -36,10 +49,17 @@ const MAX_NONCES_PER_KEY: usize = 100_000;
 
 /// The exact string that is signed.
 pub fn signing_string(method: &str, path_with_query: &str, timestamp: &str, nonce: &str, body: &[u8]) -> String {
-    format!(
-        "{CONTEXT}\n{method}\n{path_with_query}\n{timestamp}\n{nonce}\n{}",
-        hex::encode(Sha256::digest(body))
-    )
+    signing_string_of_hash(method, path_with_query, timestamp, nonce, &hex::encode(Sha256::digest(body)))
+}
+
+fn signing_string_of_hash(method: &str, path_with_query: &str, timestamp: &str, nonce: &str, body_sha256: &str) -> String {
+    format!("{CONTEXT}\n{method}\n{path_with_query}\n{timestamp}\n{nonce}\n{body_sha256}")
+}
+
+/// The string of version 2: the first form with its context replaced and the origin after it.
+fn with_origin(v1: &str, origin: &str) -> String {
+    let fields = v1.strip_prefix(CONTEXT).expect("begins with its context");
+    format!("{CONTEXT_V2}\n{origin}{fields}")
 }
 
 /// Signs a request the way the admin app must; returns the base64 `X-Admin-Signature`.
@@ -87,6 +107,8 @@ pub struct SignedHeaders<'a> {
     pub timestamp: &'a str,
     pub nonce: &'a str,
     pub signature: &'a str,
+    /// Empty for the first form.
+    pub version: &'a str,
 }
 
 /// Why a request was rejected (logged at debug level only; the client always gets 401).
@@ -97,10 +119,16 @@ pub enum Reject {
     StaleTimestamp,
     BadSignature,
     ReplayedNonce,
+    /// A form of signature this server does not take.
+    BadVersion,
 }
 
 pub struct Verifier {
     keys: Vec<([u8; 32], VerifyingKey)>,
+    /// This server's own origins (version 2).
+    origins: Vec<String>,
+    /// Only version 2.
+    require_origin: bool,
     /// key index -> nonce -> time it was seen (ms).
     nonces: Mutex<HashMap<usize, HashMap<String, i64>>>,
 }
@@ -110,8 +138,15 @@ pub fn valid_nonce(n: &str) -> bool {
 }
 
 impl Verifier {
+    #[cfg(test)]
     pub fn new(keys: &[[u8; 32]]) -> Verifier {
+        Verifier::with_origins(keys, &[], false)
+    }
+
+    pub fn with_origins(keys: &[[u8; 32]], origins: &[String], require_origin: bool) -> Verifier {
         Verifier {
+            origins: origins.to_vec(),
+            require_origin,
             keys: keys
                 .iter()
                 .filter_map(|k| VerifyingKey::from_bytes(k).ok().map(|vk| (*k, vk)))
@@ -124,6 +159,11 @@ impl Verifier {
     /// which is why the apps are given them (`/v1/info`).
     pub fn keys(&self) -> Vec<[u8; 32]> {
         self.keys.iter().map(|(k, _)| *k).collect()
+    }
+
+    /// Whether requests may name this server (version 2).
+    pub fn knows_origin(&self) -> bool {
+        !self.origins.is_empty()
     }
 
     pub fn has_key(&self, key: &[u8; 32]) -> bool {
@@ -156,6 +196,11 @@ impl Verifier {
         if !valid_nonce(h.nonce) {
             return Err(Reject::BadHeaders);
         }
+        match h.version {
+            "" | "1" if !self.require_origin => {}
+            "2" if self.knows_origin() => {}
+            _ => return Err(Reject::BadVersion),
+        }
         // Constant-time lookup: every configured key is compared.
         let mut found: Option<usize> = None;
         for (i, (k, _)) in self.keys.iter().enumerate() {
@@ -173,12 +218,26 @@ impl Verifier {
 
     /// Checks one request; on success returns the fingerprint of the key that signed it.
     pub fn verify(&self, method: &str, path_with_query: &str, h: &SignedHeaders, body: &[u8], now_ms: i64) -> Result<String, Reject> {
+        self.verify_hash(method, path_with_query, h, &hex::encode(Sha256::digest(body)), now_ms)
+    }
+
+    /// `verify` for a body that was not read yet, whose hash (hex) the request declares: the
+    /// caller must then read it and refuse it when its hash is another. The admin keys are
+    /// public (`/v1/info`), so passing `precheck` proves nothing: a large body is read only
+    /// after this.
+    pub fn verify_hash(&self, method: &str, path_with_query: &str, h: &SignedHeaders, body_sha256: &str, now_ms: i64) -> Result<String, Reject> {
         let (idx, pk, sig) = self.check_headers(h, now_ms)?;
-        let msg = signing_string(method, path_with_query, h.timestamp, h.nonce, body);
-        self.keys[idx]
-            .1
-            .verify_strict(msg.as_bytes(), &Signature::from_bytes(&sig))
-            .map_err(|_| Reject::BadSignature)?;
+        let msg = signing_string_of_hash(method, path_with_query, h.timestamp, h.nonce, body_sha256);
+        let signature = Signature::from_bytes(&sig);
+        let signed = |msg: &str| self.keys[idx].1.verify_strict(msg.as_bytes(), &signature).is_ok();
+        let good = if h.version == "2" {
+            self.origins.iter().any(|o| signed(&with_origin(&msg, o)))
+        } else {
+            signed(&msg)
+        };
+        if !good {
+            return Err(Reject::BadSignature);
+        }
         // Only signed requests reach the nonce cache, so it cannot be filled by strangers.
         let mut all = self.nonces.lock().unwrap();
         let seen = all.entry(idx).or_default();
@@ -248,7 +307,7 @@ mod tests {
         v.verify(
             r.method,
             &r.path,
-            &SignedHeaders { key: &r.key, timestamp: &r.ts, nonce: &r.nonce, signature: &r.sig },
+            &SignedHeaders { key: &r.key, timestamp: &r.ts, nonce: &r.nonce, signature: &r.sig, version: "" },
             &r.body,
             now,
         )
@@ -291,7 +350,7 @@ mod tests {
         let sk = example_key();
         let other = SigningKey::from_bytes(&[9u8; 32]);
         let v = Verifier::new(&[sk.verifying_key().to_bytes()]);
-        let h = |r: &Req| v.precheck(&SignedHeaders { key: &r.key, timestamp: &r.ts, nonce: &r.nonce, signature: &r.sig }, NOW);
+        let h = |r: &Req| v.precheck(&SignedHeaders { key: &r.key, timestamp: &r.ts, nonce: &r.nonce, signature: &r.sig, version: "" }, NOW);
         // Passes on the headers alone; the signature is checked later, with the body.
         let mut r = signed(&sk, "POST", "/v1/admin/settings", NOW, "aaaaaaaaaaaaaaaa", b"{}");
         assert_eq!(h(&r), Ok(()));
@@ -305,6 +364,56 @@ mod tests {
         r.nonce = "short".into();
         assert_eq!(h(&r), Err(Reject::BadHeaders));
     }
+
+    #[test]
+    fn a_declared_body_hash_must_be_the_signed_one() {
+        let sk = example_key();
+        let v = Verifier::new(&[sk.verifying_key().to_bytes()]);
+        let hash = |b: &[u8]| hex::encode(Sha256::digest(b));
+        let r = signed(&sk, "PUT", "/v1/admin/notices/media/x", NOW, "aaaaaaaaaaaaaaaa", b"file");
+        let h = SignedHeaders { key: &r.key, timestamp: &r.ts, nonce: &r.nonce, signature: &r.sig, version: "" };
+        assert_eq!(v.verify_hash(r.method, &r.path, &h, &hash(b"other"), NOW), Err(Reject::BadSignature));
+        assert!(v.verify_hash(r.method, &r.path, &h, &hash(b"file"), NOW).is_ok());
+        assert_eq!(v.verify_hash(r.method, &r.path, &h, &hash(b"file"), NOW), Err(Reject::ReplayedNonce));
+    }
+
+    /// The same strings and signature as admin/src-tauri/src/signing.rs.
+    #[test]
+    fn a_request_for_one_server_is_not_taken_by_another() {
+        use ed25519_dalek::Signer;
+        let sk = example_key();
+        let pk = [sk.verifying_key().to_bytes()];
+        let msg = with_origin(&signing_string("GET", "/v1/admin/overview", "1790000000000", "0123456789abcdef", b""), "https://chat.example.com");
+        assert_eq!(
+            msg,
+            "dialog-admin-v2\nhttps://chat.example.com\nGET\n/v1/admin/overview\n1790000000000\n0123456789abcdef\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut r = signed(&sk, "GET", "/v1/admin/overview", NOW, "0123456789abcdef", b"");
+        let v1 = r.sig.clone();
+        r.sig = STANDARD.encode(sk.sign(msg.as_bytes()).to_bytes());
+        assert_eq!(r.sig, EXAMPLE_SIG_V2);
+        let ask = |v: &Verifier, sig: &str, version: &str| {
+            let h = SignedHeaders { key: &r.key, timestamp: &r.ts, nonce: &r.nonce, signature: sig, version };
+            v.verify(r.method, &r.path, &h, b"", NOW).map(|_| ())
+        };
+        let own = ["https://old.example.com".to_string(), "https://chat.example.com".to_string()];
+        let server = |require| Verifier::with_origins(&pk, &own, require);
+        let other = Verifier::with_origins(&pk, &["https://other.example.com".to_string()], false);
+        assert_eq!(ask(&server(false), &r.sig, "2"), Ok(()));
+        assert_eq!(ask(&other, &r.sig, "2"), Err(Reject::BadSignature), "another server");
+        // One form does not pass for the other.
+        assert_eq!(ask(&server(false), &r.sig, ""), Err(Reject::BadSignature));
+        assert_eq!(ask(&server(false), &v1, "2"), Err(Reject::BadSignature));
+        // Released admin apps sign the first form, until the operator refuses it.
+        assert_eq!(ask(&server(false), &v1, ""), Ok(()));
+        assert_eq!(ask(&server(true), &v1, ""), Err(Reject::BadVersion));
+        assert_eq!(ask(&server(true), &r.sig, "2"), Ok(()));
+        // A server that does not know its own address cannot check the second.
+        assert_eq!(ask(&Verifier::new(&pk), &r.sig, "2"), Err(Reject::BadVersion));
+        assert_eq!(ask(&server(false), &r.sig, "3"), Err(Reject::BadVersion));
+    }
+
+    const EXAMPLE_SIG_V2: &str = "fnrmJMUfINpuXbvbYkjucDu1xPoe95jZHC0DB9N3XtdVPbatiyArH+LEnoTiWgsG0ULsIq9ORRGTq4702sRYDw==";
 
     #[test]
     fn accepts_valid_and_rejects_wrong_key() {

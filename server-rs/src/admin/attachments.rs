@@ -214,8 +214,8 @@ pub async fn list(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResul
             let created = r.i64("created_at");
             let uploaded = r.i64("state") == ATTACHMENT_UPLOADED;
             // When the cleanup job removes it (jobs.rs): an upload that never completed a day
-            // after it was started, a message attachment `attachment_ttl_days` after; no
-            // job removes an avatar.
+            // after it was started, a message attachment `attachment_ttl_days` after. No
+            // date for an avatar: only one its owner replaced goes, a month later.
             let expires_at = if !uploaded {
                 Some(created + STALE_UPLOAD_AGE_MS.min(ttl))
             } else if r.string("kind") == KIND_MESSAGE {

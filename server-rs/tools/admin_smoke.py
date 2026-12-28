@@ -40,7 +40,7 @@ def raw(method, path, body=b"", headers=None):
     return status, (json.loads(payload) if payload else None), resp.headers
 
 
-def admin(method, path, body=None, *, sk=SK, pk=PK, ts=None, nonce=None, tamper=None):
+def admin(method, path, body=None, *, sk=SK, pk=PK, ts=None, nonce=None, tamper=None, device=None):
     data = json.dumps(body).encode() if body is not None else b""
     ts = ts if ts is not None else int(time.time() * 1000)
     nonce = nonce or base64.urlsafe_b64encode(os.urandom(18)).decode()
@@ -50,6 +50,8 @@ def admin(method, path, body=None, *, sk=SK, pk=PK, ts=None, nonce=None, tamper=
     h = {"X-Admin-Key": pk, "X-Admin-Timestamp": str(ts), "X-Admin-Nonce": nonce, "X-Admin-Signature": sig}
     if body is not None:
         h["Content-Type"] = "application/json"
+    if device:
+        h["X-Admin-Device"] = device
     return raw(method, path, data, h)
 
 
@@ -75,7 +77,9 @@ def check(label, cond, detail=""):
 def main():
     a, b = register(1), register(2)
     # Spam report from a about b (with a reason).
-    st, js, _ = raw("POST", "/v1/report", json.dumps({"account_id": b["account_id"], "reason": "spam"}).encode(),
+    st, js, _ = raw("POST", "/v1/report", json.dumps({
+        "account_id": b["account_id"], "reason": "spam", "comment": "keeps writing",
+        "messages": [{"from_reporter": False, "sent_at": 1790000000000, "kind": "text", "text": "buy now"}]}).encode(),
                     {"Content-Type": "application/json", "Authorization": "Bearer " + a["token"]})
     check("report spam", st == 204, (st, js))
 
@@ -119,6 +123,11 @@ def main():
     mine = [r for r in (js or {}).get("items", []) if r["reported_account_id"] == b["account_id"]]
     check("open report listed", st == 200 and len(mine) == 1 and mine[0]["reason"] == "spam" and mine[0]["status"] == "open", (st, js))
     rid = mine[0]["id"] if mine else 0
+    check("report comment and message count", bool(mine) and mine[0]["comment"] == "keeps writing" and mine[0]["message_count"] == 1, mine)
+    st, js, _ = admin("GET", "/v1/admin/reports/%d" % rid)
+    check("report detail", st == 200 and js["messages"][0]["text"] == "buy now" and js["details_expired"] is False, (st, js))
+    st, js, _ = admin("GET", "/v1/admin/reports/999999999")
+    check("unknown report -> 404", st == 404, (st, js))
 
     st, js, _ = admin("GET", "/v1/admin/accounts?query=" + a["number"] + "&limit=20")
     check("search by number", st == 200 and [x["id"] for x in js["items"]] == [a["account_id"]], (st, js))
@@ -284,8 +293,9 @@ def main():
     def sign(text, sk=SK):
         return b64(sk.sign(text.encode()))
 
-    def as_user(acc, method, path):
-        return raw(method, path, b"", {"Authorization": "Bearer " + acc["token"]})
+    def as_user(acc, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else b""
+        return raw(method, path, data, {"Authorization": "Bearer " + acc["token"], "Content-Type": "application/json"})
 
     now = lambda: int(time.time() * 1000)
     sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
@@ -364,12 +374,104 @@ def main():
     check("notices need an account", st == 401, (st, js))
     st, js, _ = admin("GET", "/v1/admin/notices?limit=2")
     check("admin notice list", st == 200 and [i["id"] for i in js["items"]] == [one_js["id"], all_js["id"]] and js["items"][1]["target"] == "*", js)
+    accounts = admin("GET", "/v1/admin/accounts?limit=1")[1]["total"]
+    counts = lambda: [(i["received"], i["read"], i["audience"]) for i in admin("GET", "/v1/admin/notices?limit=2")[1]["items"]]
+    check("both accounts got the notice for everyone, none read", counts() == [(1, 0, 1), (2, 0, accounts)], (counts(), accounts))
+    st, js, _ = as_user(d, "POST", "/v1/notices/read", {"ids": [all_js["id"], one_js["id"], 10**12, -1]})
+    check("only a notice the account may see counts as read", st == 204 and counts() == [(1, 0, 1), (2, 1, accounts)], (st, js, counts()))
+    as_user(d, "POST", "/v1/notices/read", {"ids": [all_js["id"]]})
+    as_user(d, "GET", "/v1/notices?after=%d" % last)
+    check("read twice or fetched again counts once", counts() == [(1, 0, 1), (2, 1, accounts)], counts())
+    st, js, _ = as_user(d, "POST", "/v1/notices/read", {"ids": list(range(1, 102))})
+    check("too many ids -> 400", st == 400, (st, js))
+    check("no ids -> 204", as_user(d, "POST", "/v1/notices/read", {"ids": []})[0] == 204)
+    check("reading needs an account", raw("POST", "/v1/notices/read", b'{"ids":[1]}')[0] == 401)
     st, js, _ = admin("POST", "/v1/admin/notices/%d/delete" % all_js["id"])
     check("notice deleted", st == 204 and as_user(d, "GET", "/v1/notices?after=%d" % last)[1]["notices"] == [], (st, js))
     st, js, _ = admin("POST", "/v1/admin/accounts/%s/unbadge" % c["account_id"])
     check("badge removed", st == 204 and "badge" not in as_user(d, "GET", "/v1/directory/account/" + c["account_id"])[1], (st, js))
     st, js, _ = admin("POST", "/v1/admin/accounts/%s/unbadge" % c["account_id"])
     check("no badge to remove -> 404", st == 404, (st, js))
+
+    # --- groups: the minute a group last carried a message (never who sent it)
+    def as_user_json(acc, method, path, body):
+        return raw(method, path, json.dumps(body).encode(),
+                   {"Authorization": "Bearer " + acc["token"], "Content-Type": "application/json"})
+
+    def group_row(gid):
+        st, js, _ = admin("GET", "/v1/admin/groups/list?query=" + gid)
+        rows = [g for g in (js or {}).get("items", []) if g["id"] == gid]
+        return rows[0] if st == 200 and len(rows) == 1 else None
+
+    def group_send(gid, online=False):
+        return as_user_json(c, "PUT", "/v1/groups/%s/messages" % gid, {
+            "timestamp": now(), "online": online, "content": b64(os.urandom(48)),
+            "recipients": [{"account_id": d["account_id"], "device_id": d["device_id"], "registration_id": 0}]})
+
+    st, grp, _ = as_user_json(c, "POST", "/v1/groups", {"metadata": b64(os.urandom(32)), "members": [d["account_id"]]})
+    check("group created", st == 200 and grp.get("group_id"), (st, grp))
+    gid = grp["group_id"]
+    row = group_row(gid)
+    check("new group: no last message yet", row is not None and row["last_message_at"] is None, row)
+    st, js, _ = group_send(gid, online=True)
+    row = group_row(gid)
+    check("typing does not count as a message", st == 200 and row["last_message_at"] is None, (st, js, row))
+    before = now()
+    st, js, _ = group_send(gid)
+    first = (group_row(gid) or {}).get("last_message_at")
+    check("a group send records its minute", st == 200 and first is not None and first % 60_000 == 0
+          and before - 60_000 < first <= js["server_timestamp"], (st, js, first))
+    st, js, _ = group_send(gid)
+    second = (group_row(gid) or {}).get("last_message_at")
+    check("a send within the same minute keeps it", st == 200 and second == (js["server_timestamp"] // 60_000) * 60_000
+          and second >= first, (st, js, first, second))
+    st, js, _ = admin("GET", "/v1/admin/groups/" + gid)
+    check("group detail has it too", st == 200 and js["last_message_at"] == second, js)
+
+    # --- the record of admin actions
+    st, js, _ = admin("GET", "/v1/admin/actions?limit=1")
+    check("actions so far", st == 200 and js["chain_ok"] and len(js["actions"]) == 1 and js["more"], (st, js))
+    last = js["actions"][0]["id"]
+    logout = "/v1/admin/accounts/%s/logout" % a["account_id"]
+    st, _, _ = admin("POST", logout)
+    st2, _, _ = admin("POST", logout + "?q=private")
+    st3, js, _ = admin("GET", "/v1/admin/actions?limit=4")
+    rows = js["actions"][::-1]
+    check("two rows per action", st3 == 200 and [r["id"] for r in rows] == list(range(last + 1, last + 5)), js)
+    check("what was done and how it ended", rows[0]["path"] == logout and rows[0]["status"] is None and rows[1]["status"] == st
+          and rows[1]["request_id"] == rows[0]["id"] and rows[3]["status"] == st2, rows)
+    check("no query string", rows[2]["path"] == logout, rows)
+    check("the chain holds", js["chain_ok"] and js["more"], js)
+    st, js, _ = admin("GET", "/v1/admin/actions?limit=500")
+    check("reading leaves no row", st == 200 and js["actions"][0]["id"] == last + 4 and js["chain_ok"], js["actions"][:2])
+    st, js, _ = admin("GET", "/v1/admin/actions?limit=2&before=%d" % (last + 3))
+    check("older page", [r["id"] for r in js["actions"]] == [last + 2, last + 1] and js["chain_ok"], js)
+
+    # --- notifications of the admin app (pushes themselves need an APNs key)
+    phone = os.urandom(16).hex()
+    st, js, _ = admin("GET", "/v1/admin/push", device=phone)
+    check("push: not registered", st == 200 and js["registered"] is False and js["kinds"] == [] and len(js["all_kinds"]) == 5, (st, js))
+    st2, _, _ = admin("GET", "/v1/admin/push")
+    check("push: the device must be named", st2 == 400, st2)
+    st, _, _ = admin("PUT", "/v1/admin/push", {"token": os.urandom(32).hex(), "platform": "ios", "environment": "sandbox"}, device=phone)
+    check("push: registered where there is an APNs key", st == (204 if js["available"] else 409), st)
+    st, _, _ = admin("PUT", "/v1/admin/push/kinds", {"kinds": ["report"]}, device=phone)
+    check("push: kinds of a registered device", st == (204 if js["available"] else 404), st)
+    st, _, _ = admin("POST", "/v1/admin/push/unregister", device=phone)
+    check("push: unregistered", st == 204, st)
+
+    # --- a signature that names the server
+    st, info, _ = raw("GET", "/v1/info")
+    def named(origin):
+        ts, nonce, path = str(int(time.time() * 1000)), os.urandom(12).hex(), "/v1/admin/security"
+        msg = "\n".join(["dialog-admin-v2", origin, "GET", path, ts, nonce, hashlib.sha256(b"").hexdigest()])
+        return raw("GET", path, headers={"X-Admin-Key": PK, "X-Admin-Timestamp": ts, "X-Admin-Nonce": nonce,
+                                         "X-Admin-Signature": b64(SK.sign(msg.encode())), "X-Admin-Signature-Version": "2"})[0]
+    if info.get("admin_signature_version") == 2:
+        check("signed for this server", named(BASE) == 200)
+        check("signed for another server -> 401", named("https://other.example.com") == 401)
+    else:
+        check("a server without its origin refuses version 2", named(BASE) == 401)
 
     print("\n%d failure(s)" % len(FAILS))
     sys.exit(1 if FAILS else 0)

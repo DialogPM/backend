@@ -112,6 +112,7 @@ pub async fn phone(
         Ok(h) if h.len() == PHONE_HASH_LEN => h,
         _ => return Err(bad_request("hash must be a base64url SHA-256 value")),
     };
+    charge_phone_hash(&st, &p.account)?;
     phone_entry(&st, &hash).await
 }
 
@@ -133,7 +134,23 @@ pub async fn phone_post(State(st): State<AppState>, p: Principal, body: Body) ->
         .or_else(|| RAW_URL_LENIENT.decode(req.hash.trim_end_matches('=')).ok())
         .filter(|h| h.len() == PHONE_HASH_LEN)
         .ok_or_else(|| bad_request("hash must be a base64 SHA-256 value"))?;
+    charge_phone_hash(&st, &p.account)?;
     phone_entry(&st, &hash).await
+}
+
+/// Whether `account` may look up one more phone hash now with [`phone`] or [`phone_post`]: one
+/// hash of the same `directory_phone_hashes` budget that [`phones`] draws from, so that asking
+/// for the hashes one at a time tests no more of the phone directory than asking in batches.
+/// (Not the `directory_phones` request budget: that one counts whole address books.)
+pub(crate) fn phone_hash_allowed(limiter: &Limiter, rules: &Rules, account: &str) -> Result<(), std::time::Duration> {
+    limiter.allow_n(&format!("dir-phone-hashes:acct:{account}"), rules.directory_phone_hashes, 1)
+}
+
+fn charge_phone_hash(st: &AppState, account: &str) -> Result<(), crate::error::ApiError> {
+    phone_hash_allowed(&st.limiter, &st.limits, account).map_err(|wait| {
+        crate::metrics::rate_limited("dir-phone-hashes");
+        crate::error::rate_limited(wait)
+    })
 }
 
 /// The directory entry of the account with this phone hash, if its owner made it findable.
@@ -251,6 +268,12 @@ pub async fn put_profile(State(st): State<AppState>, p: Principal, body: Body) -
         return Err(too_large("data exceeds 64 KiB"));
     }
     optional_attachment_id("avatar_id", req.avatar_id.as_deref())?;
+    let mut tx = st.db.begin().await?;
+    let old = sqlx::query("SELECT avatar_id FROM profiles WHERE account_id = ? FOR UPDATE")
+        .bind(&p.account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .and_then(|r| r.opt_string("avatar_id"));
     sqlx::query!(
         "INSERT INTO profiles (account_id, data, avatar_id, updated_at) VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE data = VALUES(data), avatar_id = VALUES(avatar_id), updated_at = VALUES(updated_at)",
@@ -259,8 +282,10 @@ pub async fn put_profile(State(st): State<AppState>, p: Principal, body: Body) -
         &req.avatar_id,
         crate::now_millis()
     )
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    super::attachments::avatar_replaced(&mut tx, &p.account, old.as_deref(), req.avatar_id.as_deref()).await?;
+    tx.commit().await?;
     Ok(no_content())
 }
 
@@ -319,6 +344,18 @@ mod tests {
             assert!(phone_lookup_allowed(&limiter, &rules, "c", 1).is_ok());
         }
         assert!(phone_lookup_allowed(&limiter, &rules, "c", 1).is_err());
+        // Hashes looked up one at a time come out of the same day's budget as the batches.
+        let limiter = Limiter::new();
+        assert!(phone_lookup_allowed(&limiter, &rules, "e", budget.min(MAX_PHONE_HASHES) - 1).is_ok());
+        let mut left = budget - (budget.min(MAX_PHONE_HASHES) - 1);
+        while left > 0 {
+            assert!(phone_hash_allowed(&limiter, &rules, "e").is_ok());
+            left -= 1;
+        }
+        let wait = phone_hash_allowed(&limiter, &rules, "e").unwrap_err();
+        assert!(wait > std::time::Duration::from_secs(1));
+        assert!(phone_lookup_allowed(&limiter, &rules, "e", 2).is_err(), "nor in a batch");
+        assert!(phone_hash_allowed(&limiter, &rules, "f").is_ok(), "another account has its own");
         // Rate limits switched off (the end-to-end tests): nothing is refused.
         let off = Rules::default();
         for _ in 0..100 {

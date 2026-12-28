@@ -40,6 +40,9 @@ pub trait Store: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StorageError>>;
     /// Opens the object and returns its content stream and size.
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(ByteStream, u64), StorageError>>;
+    /// The bytes `start..end` (end exclusive) of an object of at least `end` bytes, read in
+    /// pieces of at most [`RANGE_PIECE`]: never the whole of a large range in memory.
+    fn get_range(&self, key: &str, start: u64, end: u64) -> ByteStream;
     /// Removes the object; a missing object is not an error.
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
 }
@@ -51,6 +54,9 @@ pub mod async_trait_shim {
 /// Uploads up to this size are buffered in memory; larger ones are spooled to a temp file
 /// (S3 needs a known, replayable body).
 const MEMORY_SPOOL_LIMIT: u64 = 32 << 20;
+
+/// How much of a range is asked of the storage service at a time.
+const RANGE_PIECE: u64 = 4 << 20;
 
 /// Reads exactly `size` bytes; fewer means SizeMismatch.
 async fn read_exact_all(
@@ -309,6 +315,37 @@ impl Store for Minio {
         })
     }
 
+    fn get_range(&self, key: &str, start: u64, end: u64) -> ByteStream {
+        let bucket = self.bucket.clone();
+        let path = format!("/{key}");
+        Box::pin(futures_util::stream::try_unfold(start, move |at| {
+            let (bucket, path) = (bucket.clone(), path.clone());
+            async move {
+                if at >= end {
+                    return Ok(None);
+                }
+                let last = end.min(at + RANGE_PIECE) - 1; // inclusive, as in the header
+                let (bucket, path) = (&bucket, &path);
+                let resp = with_retry(
+                    "get object range",
+                    |out: &Result<s3::request::ResponseData, S3Error>| match out {
+                        Ok(resp) => passing_status(resp.status_code()),
+                        Err(e) => passing_error(e),
+                    },
+                    || async move { bucket.get_object_range(path, at, Some(last)).await },
+                )
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let piece = resp.bytes().clone();
+                // Anything but exactly these bytes would shift the rest of the file.
+                if resp.status_code() != 206 || piece.len() as u64 != last + 1 - at {
+                    return Err(std::io::Error::other(format!("get object range: HTTP {}, {} bytes", resp.status_code(), piece.len())));
+                }
+                Ok(Some((piece, last + 1)))
+            }
+        }))
+    }
+
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             let (bucket, path) = (&self.bucket, &format!("/{key}"));
@@ -357,6 +394,17 @@ impl Store for Memory {
             let s = futures_util::stream::once(async move { Ok(Bytes::from(b)) });
             Ok((Box::pin(s) as ByteStream, n))
         })
+    }
+    fn get_range(&self, key: &str, start: u64, end: u64) -> ByteStream {
+        let part = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(|b| b.get(start as usize..end as usize))
+            .map(Bytes::copy_from_slice)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
+        Box::pin(futures_util::stream::once(async move { part }))
     }
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
@@ -468,6 +516,13 @@ mod s3_tests {
                 got.extend_from_slice(&chunk.expect("chunk"));
             }
             assert!(got == data, "the object read back differs ({size} bytes)");
+            let (from, to) = (size / 3, size - 1);
+            let mut part = store.get_range(&key, from, to);
+            let mut got = Vec::new();
+            while let Some(chunk) = part.next().await {
+                got.extend_from_slice(&chunk.expect("chunk"));
+            }
+            assert!(got == data[from as usize..to as usize], "a range read back differs ({size} bytes)");
             store.delete(&key).await.expect("delete");
             assert!(matches!(store.get(&key).await, Err(StorageError::NotFound)), "still there after delete");
             store.delete(&key).await.expect("deleting a missing object is not an error");

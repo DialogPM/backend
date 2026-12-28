@@ -19,6 +19,9 @@ pub struct Settings {
     pub attachment_max_bytes: i64,
     /// Linked devices not seen for this many days are unlinked; 0 disables.
     pub inactive_device_days: i64,
+    /// A login to an account at its device limit takes the place of the device idle the longest,
+    /// if it was not used for this many hours; 0 = such a login is refused.
+    pub login_replaces_idle_device_hours: i64,
     /// Undelivered messages (queued envelopes) are deleted after this many days.
     pub message_ttl_days: i64,
     /// Raise the proof-of-work automatically during a registration surge (adaptive_pow.rs).
@@ -31,6 +34,54 @@ pub struct Settings {
     /// [`VERSION_NAMES`], packed by [`parse_version`]; 0 = not announced. An app older than
     /// "latest" offers the update, one older than "min" requires it.
     pub client_versions: [i64; 6],
+    /// Calls with someone who is not a contact go through the TURN relay only, so that a
+    /// stranger never learns a user's IP address; costs the relay's bandwidth. Announced in
+    /// `/v1/info` (`calls_relay_strangers`) and applied by the apps. Off unless an admin
+    /// turns it on.
+    pub calls_relay_strangers: bool,
+    /// Whether the users' own "relay only" choice for calls counts. Announced in `/v1/info`
+    /// (`calls_relay_policy`) and applied by the apps. [`RelayPolicy::User`] unless an admin
+    /// changes it.
+    pub calls_relay_policy: RelayPolicy,
+    /// Large group calls go through the media server (server-sfu, `CHATAPP_SFU_URL`). Off
+    /// unless turned on: `/v1/info` then says `sfu_enabled: false` and no admission token is
+    /// issued, so every group call stays peer to peer. On has no effect without a media
+    /// server configured ([`Settings::large_calls`]).
+    pub calls_large_enabled: bool,
+    /// Defaults of two per-device call settings of the mobile apps, announced in `/v1/info`
+    /// (`defaults`); an app follows them until its user chooses for themself. Whether the
+    /// phone's call screen and call notifications show who is calling (off: only the app's
+    /// name). On unless an admin turns it off.
+    pub default_call_show_caller: bool,
+    /// Whether calls appear in the phone's own call history, from where they can be called
+    /// back. On unless an admin turns it off.
+    pub default_call_system_history: bool,
+}
+
+/// Who decides whether calls go through the TURN relay only (`calls_relay_policy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayPolicy {
+    /// Each user's "relay only" setting is respected.
+    User,
+    /// That setting is ignored: every call tries the direct path, and the relay carries it only
+    /// when there is none (TURN servers are still handed out).
+    Direct,
+    /// Every call goes through the relay only, whatever the user chose.
+    Relay,
+}
+
+impl RelayPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelayPolicy::User => "user",
+            RelayPolicy::Direct => "direct",
+            RelayPolicy::Relay => "relay",
+        }
+    }
+
+    pub fn parse(v: &str) -> Option<RelayPolicy> {
+        [RelayPolicy::User, RelayPolicy::Direct, RelayPolicy::Relay].into_iter().find(|p| p.as_str() == v)
+    }
 }
 
 /// Version settings (strings "major.minor.patch", "" = not announced), per platform.
@@ -92,6 +143,21 @@ impl Settings {
 }
 
 impl Settings {
+    /// Whether large calls are offered: the media server is configured and the setting is on.
+    /// What `/v1/info` announces as `sfu_enabled` and what the token endpoint checks.
+    pub fn large_calls(&self, cfg: &Config) -> bool {
+        self.calls_large_enabled && !cfg.sfu_url.is_empty()
+    }
+
+    /// `defaults` of `/v1/info`: the defaults of the apps' per-device settings. Always
+    /// present, every key included.
+    pub fn app_defaults_json(&self) -> Value {
+        json!({
+            "call_show_caller": self.default_call_show_caller,
+            "call_system_history": self.default_call_system_history,
+        })
+    }
+
     pub fn from_config(c: &Config) -> Settings {
         Settings {
             registration_enabled: c.registration_enabled,
@@ -99,22 +165,29 @@ impl Settings {
             max_devices: c.max_devices,
             attachment_max_bytes: c.attachment_max_bytes,
             inactive_device_days: c.inactive_device_days,
+            login_replaces_idle_device_hours: c.login_replaces_idle_device_hours,
             message_ttl_days: c.message_ttl_days,
             pow_adaptive: true,
             pow_adaptive_threshold: 100,
             // ~10 s on a phone (each bit doubles the work of the default 20 bits).
             pow_adaptive_max_bits: 23,
             client_versions: [0; 6],
+            calls_relay_strangers: false,
+            calls_relay_policy: RelayPolicy::User,
+            calls_large_enabled: c.calls_large_enabled,
+            default_call_show_caller: true,
+            default_call_system_history: true,
         }
     }
 }
 
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 21] = [
     "registration_enabled",
     "pow_bits",
     "max_devices",
     "attachment_max_bytes",
     "inactive_device_days",
+    "login_replaces_idle_device_hours",
     "message_ttl_days",
     "pow_adaptive",
     "pow_adaptive_threshold",
@@ -125,6 +198,11 @@ pub const NAMES: [&str; 15] = [
     "client_min_android",
     "client_latest_ios",
     "client_min_ios",
+    "calls_relay_strangers",
+    "calls_relay_policy",
+    "calls_large_enabled",
+    "default_call_show_caller",
+    "default_call_system_history",
 ];
 
 /// Inclusive range of the integer settings an admin may set.
@@ -134,6 +212,7 @@ pub fn range(name: &str) -> Option<(i64, i64)> {
         "max_devices" => (1, 20),
         "attachment_max_bytes" => (1 << 20, 2 << 30),
         "inactive_device_days" => (7, 365),
+        "login_replaces_idle_device_hours" => (0, 8760),
         "message_ttl_days" => (1, 365),
         "pow_adaptive_threshold" => (10, 100_000),
         "pow_adaptive_max_bits" => (0, 28),
@@ -165,6 +244,11 @@ pub fn validate_changes(body: &Value) -> Result<Vec<Change>, String> {
             out.push((name, Some(Value::String(format_version(n)))));
             continue;
         }
+        if name == "calls_relay_policy" {
+            let p = v.as_str().and_then(RelayPolicy::parse).ok_or_else(|| format!("{name} must be \"user\", \"direct\" or \"relay\""))?;
+            out.push((name, Some(Value::String(p.as_str().into()))));
+            continue;
+        }
         let value = match range(name) {
             None => Value::Bool(v.as_bool().ok_or_else(|| format!("{name} must be a boolean"))?),
             Some((min, max)) => {
@@ -187,10 +271,19 @@ fn apply(s: &mut Settings, name: &str, v: &Value) -> bool {
         ("max_devices", v) if v.is_i64() => s.max_devices = v.as_i64().unwrap_or_default(),
         ("attachment_max_bytes", v) if v.is_i64() => s.attachment_max_bytes = v.as_i64().unwrap_or_default(),
         ("inactive_device_days", v) if v.is_i64() => s.inactive_device_days = v.as_i64().unwrap_or_default(),
+        ("login_replaces_idle_device_hours", v) if v.is_i64() => s.login_replaces_idle_device_hours = v.as_i64().unwrap_or_default(),
         ("message_ttl_days", v) if v.is_i64() => s.message_ttl_days = v.as_i64().unwrap_or_default(),
         ("pow_adaptive", Value::Bool(b)) => s.pow_adaptive = *b,
+        ("calls_relay_strangers", Value::Bool(b)) => s.calls_relay_strangers = *b,
+        ("calls_large_enabled", Value::Bool(b)) => s.calls_large_enabled = *b,
+        ("default_call_show_caller", Value::Bool(b)) => s.default_call_show_caller = *b,
+        ("default_call_system_history", Value::Bool(b)) => s.default_call_system_history = *b,
         ("pow_adaptive_threshold", v) if v.is_i64() => s.pow_adaptive_threshold = v.as_i64().unwrap_or_default(),
         ("pow_adaptive_max_bits", v) if v.is_i64() => s.pow_adaptive_max_bits = v.as_i64().unwrap_or_default(),
+        ("calls_relay_policy", Value::String(text)) => match RelayPolicy::parse(text) {
+            Some(p) => s.calls_relay_policy = p,
+            None => return false,
+        },
         (name, Value::String(text)) => match (VERSION_NAMES.iter().position(|n| *n == name), parse_version(text)) {
             (Some(i), Some(n)) => s.client_versions[i] = n,
             _ => return false,
@@ -310,8 +403,14 @@ fn value_of(s: &Settings, name: &str) -> Value {
         "max_devices" => s.max_devices.into(),
         "attachment_max_bytes" => s.attachment_max_bytes.into(),
         "inactive_device_days" => s.inactive_device_days.into(),
+        "login_replaces_idle_device_hours" => s.login_replaces_idle_device_hours.into(),
         "message_ttl_days" => s.message_ttl_days.into(),
         "pow_adaptive" => Value::Bool(s.pow_adaptive),
+        "calls_relay_strangers" => Value::Bool(s.calls_relay_strangers),
+        "calls_relay_policy" => Value::String(s.calls_relay_policy.as_str().into()),
+        "calls_large_enabled" => Value::Bool(s.calls_large_enabled),
+        "default_call_show_caller" => Value::Bool(s.default_call_show_caller),
+        "default_call_system_history" => Value::Bool(s.default_call_system_history),
         "pow_adaptive_threshold" => s.pow_adaptive_threshold.into(),
         "pow_adaptive_max_bits" => s.pow_adaptive_max_bits.into(),
         name => match VERSION_NAMES.iter().position(|n| *n == name) {
@@ -350,6 +449,11 @@ mod tests {
         assert!(ok(json!({"inactive_device_days": 365})));
         assert!(!ok(json!({"inactive_device_days": 6})));
         assert!(!ok(json!({"inactive_device_days": 366})));
+        assert!(ok(json!({"login_replaces_idle_device_hours": 0})));
+        assert!(ok(json!({"login_replaces_idle_device_hours": 8760})));
+        assert!(!ok(json!({"login_replaces_idle_device_hours": -1})));
+        assert!(!ok(json!({"login_replaces_idle_device_hours": 8761})));
+        assert!(!ok(json!({"login_replaces_idle_device_hours": true})));
         assert!(ok(json!({"registration_enabled": false})));
         assert!(!ok(json!({"registration_enabled": 0})));
         assert!(!ok(json!({"unknown": 1})));
@@ -372,6 +476,18 @@ mod tests {
         assert_eq!(rt.get().max_devices, 6);
         assert_eq!(rt.describe()["max_devices"]["source"], "env");
         assert_eq!(rt.describe()["registration_enabled"]["source"], "override");
+    }
+
+    /// On (24 hours) until an admin changes it; 0 turns it off and is a value, not a reset.
+    #[test]
+    fn login_replaces_idle_device_hours() {
+        let rt = Runtime::new(env());
+        assert_eq!(rt.describe()["login_replaces_idle_device_hours"], json!({"value": 24, "source": "env"}));
+        rt.apply_changes(&validate_changes(&json!({"login_replaces_idle_device_hours": 0})).unwrap());
+        assert_eq!(rt.get().login_replaces_idle_device_hours, 0);
+        assert_eq!(rt.describe()["login_replaces_idle_device_hours"], json!({"value": 0, "source": "override"}));
+        rt.apply_changes(&validate_changes(&json!({"login_replaces_idle_device_hours": null})).unwrap());
+        assert_eq!(rt.get().login_replaces_idle_device_hours, 24);
     }
 
     #[test]
@@ -401,5 +517,126 @@ mod tests {
         assert_eq!(rt.describe()["client_latest_ios"], json!({"value": "1.0.1", "source": "override"}));
         rt.apply_changes(&validate_changes(&json!({"client_latest_ios": null, "client_min_desktop": ""})).unwrap());
         assert_eq!(rt.get().client_versions_json(), Some(json!({"desktop": {"latest": "0.1.2"}})));
+    }
+
+    /// Relaying the calls with people who are not contacts is off until an admin turns it
+    /// on, and resetting it turns it off again.
+    #[test]
+    fn calls_relay_strangers() {
+        let rt = Runtime::new(env());
+        assert!(!rt.get().calls_relay_strangers, "off by default");
+        assert_eq!(rt.describe()["calls_relay_strangers"], json!({"value": false, "source": "env"}));
+        let ok = |v: Value| validate_changes(&v).is_ok();
+        assert!(ok(json!({"calls_relay_strangers": true})));
+        assert!(ok(json!({"calls_relay_strangers": false})));
+        assert!(ok(json!({"calls_relay_strangers": null})));
+        for bad in [json!(1), json!("true"), json!("on"), json!([true])] {
+            assert!(!ok(json!({"calls_relay_strangers": bad})), "{bad}");
+        }
+
+        rt.apply_changes(&validate_changes(&json!({"calls_relay_strangers": true})).unwrap());
+        assert!(rt.get().calls_relay_strangers);
+        assert_eq!(rt.describe()["calls_relay_strangers"], json!({"value": true, "source": "override"}));
+        // The other settings are untouched.
+        assert_eq!(Settings { calls_relay_strangers: false, ..rt.get() }, env());
+        rt.apply_changes(&validate_changes(&json!({"calls_relay_strangers": false})).unwrap());
+        assert!(!rt.get().calls_relay_strangers);
+        assert_eq!(rt.describe()["calls_relay_strangers"]["source"], "override");
+        rt.apply_changes(&validate_changes(&json!({"calls_relay_strangers": true})).unwrap());
+        rt.apply_changes(&validate_changes(&json!({"calls_relay_strangers": null})).unwrap());
+        assert!(!rt.get().calls_relay_strangers, "reset goes back to off");
+        assert_eq!(rt.describe()["calls_relay_strangers"], json!({"value": false, "source": "env"}));
+    }
+
+    /// Each user's "relay only" choice counts until an admin says otherwise, only the three
+    /// known values are accepted, and a reset goes back to the users' choice.
+    #[test]
+    fn calls_relay_policy() {
+        let rt = Runtime::new(env());
+        assert_eq!(rt.get().calls_relay_policy, RelayPolicy::User, "the users decide by default");
+        assert_eq!(rt.describe()["calls_relay_policy"], json!({"value": "user", "source": "env"}));
+        let ok = |v: Value| validate_changes(&v).is_ok();
+        for bad in [json!("never"), json!(""), json!("Direct"), json!(" direct"), json!(true), json!(1), json!(["direct"])] {
+            assert!(!ok(json!({"calls_relay_policy": bad})), "{bad}");
+        }
+        for (value, policy) in [("direct", RelayPolicy::Direct), ("relay", RelayPolicy::Relay), ("user", RelayPolicy::User)] {
+            rt.apply_changes(&validate_changes(&json!({"calls_relay_policy": value})).unwrap());
+            assert_eq!(rt.get().calls_relay_policy, policy);
+            assert_eq!(rt.describe()["calls_relay_policy"], json!({"value": value, "source": "override"}));
+            // The other settings are untouched.
+            assert_eq!(Settings { calls_relay_policy: RelayPolicy::User, ..rt.get() }, env());
+        }
+        rt.apply_changes(&validate_changes(&json!({"calls_relay_policy": "direct"})).unwrap());
+        rt.apply_changes(&validate_changes(&json!({"calls_relay_policy": null})).unwrap());
+        assert_eq!(rt.describe()["calls_relay_policy"], json!({"value": "user", "source": "env"}), "reset goes back to the users' choice");
+    }
+
+    /// Large calls are off until an admin turns them on, and are never offered without a
+    /// media server, whatever the setting says.
+    #[test]
+    fn calls_large_enabled() {
+        let none = Config::default();
+        let with_sfu = Config { sfu_url: "https://sfu.example.com".into(), sfu_secret: "0123456789abcdef0123456789abcdef".into(), ..Config::default() };
+        let rt = Runtime::new(env());
+        assert!(!rt.get().calls_large_enabled, "off by default");
+        assert_eq!(rt.describe()["calls_large_enabled"], json!({"value": false, "source": "env"}));
+        assert!(!rt.get().large_calls(&with_sfu), "a configured media server is not used while the setting is off");
+        assert!(!rt.get().large_calls(&none));
+        let ok = |v: Value| validate_changes(&v).is_ok();
+        assert!(ok(json!({"calls_large_enabled": true})));
+        assert!(ok(json!({"calls_large_enabled": null})));
+        for bad in [json!(1), json!("true"), json!([true])] {
+            assert!(!ok(json!({"calls_large_enabled": bad})), "{bad}");
+        }
+
+        rt.apply_changes(&validate_changes(&json!({"calls_large_enabled": true})).unwrap());
+        assert!(rt.get().calls_large_enabled);
+        assert_eq!(rt.describe()["calls_large_enabled"], json!({"value": true, "source": "override"}));
+        assert!(rt.get().large_calls(&with_sfu));
+        assert!(!rt.get().large_calls(&none), "on, but no media server: not offered");
+        assert!(!rt.get().calls_relay_strangers, "the other call setting is separate");
+        rt.apply_changes(&validate_changes(&json!({"calls_large_enabled": false})).unwrap());
+        assert!(!rt.get().large_calls(&with_sfu));
+        assert_eq!(rt.describe()["calls_large_enabled"]["source"], "override");
+        rt.apply_changes(&validate_changes(&json!({"calls_large_enabled": true})).unwrap());
+        rt.apply_changes(&validate_changes(&json!({"calls_large_enabled": null})).unwrap());
+        assert!(!rt.get().calls_large_enabled && !rt.get().large_calls(&with_sfu), "reset goes back to off");
+        assert_eq!(rt.describe()["calls_large_enabled"], json!({"value": false, "source": "env"}));
+
+        // The environment can turn it on for an installation (the admin can still turn it off).
+        let rt = Runtime::new(Settings::from_config(&Config { calls_large_enabled: true, ..with_sfu.clone() }));
+        assert!(rt.get().large_calls(&with_sfu));
+        assert_eq!(rt.describe()["calls_large_enabled"], json!({"value": true, "source": "env"}));
+        rt.apply_changes(&validate_changes(&json!({"calls_large_enabled": false})).unwrap());
+        assert!(!rt.get().large_calls(&with_sfu));
+    }
+
+    /// The defaults announced to the apps are on until an admin turns them off, follow the
+    /// stored value, and go back to on when reset.
+    #[test]
+    fn app_defaults() {
+        let rt = Runtime::new(env());
+        assert_eq!(rt.get().app_defaults_json(), json!({"call_show_caller": true, "call_system_history": true}));
+        for name in ["default_call_show_caller", "default_call_system_history"] {
+            assert_eq!(rt.describe()[name], json!({"value": true, "source": "env"}), "{name}");
+            let ok = |v: Value| validate_changes(&v).is_ok();
+            assert!(ok(json!({ name: false })));
+            assert!(ok(json!({ name: null })));
+            for bad in [json!(0), json!("false"), json!([false])] {
+                assert!(!ok(json!({ name: bad })), "{name} {bad}");
+            }
+        }
+
+        rt.apply_changes(&validate_changes(&json!({"default_call_show_caller": false})).unwrap());
+        assert_eq!(rt.get().app_defaults_json(), json!({"call_show_caller": false, "call_system_history": true}));
+        assert_eq!(rt.describe()["default_call_show_caller"], json!({"value": false, "source": "override"}));
+        // The other settings are untouched.
+        assert_eq!(Settings { default_call_show_caller: true, ..rt.get() }, env());
+        rt.apply_changes(&validate_changes(&json!({"default_call_system_history": false})).unwrap());
+        assert_eq!(rt.get().app_defaults_json(), json!({"call_show_caller": false, "call_system_history": false}));
+        rt.apply_changes(&validate_changes(&json!({"default_call_show_caller": null, "default_call_system_history": true})).unwrap());
+        assert_eq!(rt.get().app_defaults_json(), json!({"call_show_caller": true, "call_system_history": true}));
+        assert_eq!(rt.describe()["default_call_show_caller"], json!({"value": true, "source": "env"}), "reset goes back to on");
+        assert_eq!(rt.describe()["default_call_system_history"]["source"], "override");
     }
 }
