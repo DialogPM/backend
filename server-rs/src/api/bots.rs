@@ -1055,6 +1055,7 @@ async fn deliver_bot_message(
             server_timestamp: now,
             content: content.clone(),
             dest_account: account.to_string(),
+            expires_at: None,
         })
         .collect();
     messages::drop_for_full_queues(&mut tx, &mut envs).await?;

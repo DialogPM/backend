@@ -60,6 +60,22 @@ pub struct Config {
     pub twilio_auth_token: String,
     pub twilio_from: String,
 
+    /// Stories are offered to the apps (the default of the admin setting `stories_enabled`,
+    /// settings.rs). Off unless turned on, here or by an admin.
+    pub stories_enabled: bool,
+
+    /// Phone numbers confirmed by a message the user sends to `phone_confirm_number` in another
+    /// messenger (api/phone_confirm.rs): offered (the default of the admin setting
+    /// `phone_confirm_enabled`, settings.rs). Off unless turned on, here or by an admin.
+    pub phone_confirm_enabled: bool,
+    /// The operator's number there (E.164), which the apps show: the default of the admin setting
+    /// `phone_confirm_number`.
+    pub phone_confirm_number: String,
+    /// The word the provider's webhook set-up sends back (chosen by the operator).
+    pub phone_confirm_verify_token: String,
+    /// Signs the provider's webhook calls.
+    pub phone_confirm_app_secret: String,
+
     /// Firebase service account JSON used for push notifications; empty disables push.
     pub fcm_credentials_file: String,
     /// A push gateway (docs/PUSH-GATEWAY.md) that sends the pushes for a server without
@@ -201,6 +217,11 @@ impl Default for Config {
             twilio_account_sid: String::new(),
             twilio_auth_token: String::new(),
             twilio_from: String::new(),
+            stories_enabled: false,
+            phone_confirm_enabled: false,
+            phone_confirm_number: String::new(),
+            phone_confirm_verify_token: String::new(),
+            phone_confirm_app_secret: String::new(),
             fcm_credentials_file: String::new(),
             push_gateway_url: String::new(),
             push_gateway_key: String::new(),
@@ -394,6 +415,11 @@ impl Config {
         string!("CHATAPP_TWILIO_ACCOUNT_SID", c.twilio_account_sid);
         string!("CHATAPP_TWILIO_AUTH_TOKEN", c.twilio_auth_token);
         string!("CHATAPP_TWILIO_FROM", c.twilio_from);
+        boolean!("CHATAPP_STORIES_ENABLED", c.stories_enabled);
+        boolean!("CHATAPP_PHONE_CONFIRM_ENABLED", c.phone_confirm_enabled);
+        string!("CHATAPP_PHONE_CONFIRM_NUMBER", c.phone_confirm_number);
+        string!("CHATAPP_PHONE_CONFIRM_VERIFY_TOKEN", c.phone_confirm_verify_token);
+        string!("CHATAPP_PHONE_CONFIRM_APP_SECRET", c.phone_confirm_app_secret);
         string!("CHATAPP_FCM_CREDENTIALS_FILE", c.fcm_credentials_file);
         string!("CHATAPP_PUSH_GATEWAY_URL", c.push_gateway_url);
         string!("CHATAPP_PUSH_GATEWAY_KEY", c.push_gateway_key);
@@ -533,6 +559,13 @@ impl Config {
                 "CHATAPP_SMS_PROVIDER: unknown provider {other:?} (log, twilio, none)"
             )),
         }
+        if !c.phone_confirm_number.is_empty() && !crate::validate::valid_phone(&c.phone_confirm_number) {
+            errs.push("CHATAPP_PHONE_CONFIRM_NUMBER: must be in E.164 format (+15550000000)".into());
+        }
+        // The number is not required here: an admin can set it at runtime.
+        if c.phone_confirm_enabled && !c.phone_confirm_secrets() {
+            errs.push("CHATAPP_PHONE_CONFIRM_ENABLED requires CHATAPP_PHONE_CONFIRM_VERIFY_TOKEN and CHATAPP_PHONE_CONFIRM_APP_SECRET".into());
+        }
         for u in &c.turn_urls {
             if !u.starts_with("turn:") && !u.starts_with("turns:") {
                 errs.push(format!(
@@ -600,6 +633,12 @@ impl Config {
         }
     }
 
+    /// Whether the provider's two secrets are set. The number is a runtime setting
+    /// (`Settings::phone_confirm_configured`).
+    pub fn phone_confirm_secrets(&self) -> bool {
+        !self.phone_confirm_verify_token.is_empty() && !self.phone_confirm_app_secret.is_empty()
+    }
+
     pub fn from_env() -> Result<Config, String> {
         Config::load(|k| std::env::var(k).ok())
     }
@@ -665,6 +704,27 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn phone_confirmation_needs_its_settings() {
+        let base = [
+            ("CHATAPP_MYSQL_DSN", "u:p@tcp(h:3306)/db"),
+            ("CHATAPP_SERVER_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("CHATAPP_MINIO_ACCESS_KEY", "a"),
+            ("CHATAPP_MINIO_SECRET_KEY", "b"),
+        ];
+        let with = |more: &[(&str, &str)]| Config::load(env(&[&base[..], more].concat()));
+        let c = with(&[]).unwrap();
+        assert!(!c.phone_confirm_enabled && !c.phone_confirm_secrets(), "off by default");
+        assert!(!c.stories_enabled && with(&[("CHATAPP_STORIES_ENABLED", "true")]).unwrap().stories_enabled, "off by default too");
+        let on = ("CHATAPP_PHONE_CONFIRM_ENABLED", "true");
+        assert!(with(&[on]).unwrap_err().contains("CHATAPP_PHONE_CONFIRM_APP_SECRET"));
+        let rest = [("CHATAPP_PHONE_CONFIRM_VERIFY_TOKEN", "t"), ("CHATAPP_PHONE_CONFIRM_APP_SECRET", "s")];
+        assert!(with(&[on, rest[0]]).is_err() && with(&[on, rest[1]]).is_err());
+        assert!(with(&[&[on], &rest[..]].concat()).unwrap().phone_confirm_secrets(), "the number can come from an admin");
+        assert_eq!(with(&[&[on, ("CHATAPP_PHONE_CONFIRM_NUMBER", "+15550000000")], &rest[..]].concat()).unwrap().phone_confirm_number, "+15550000000");
+        assert!(with(&[&[("CHATAPP_PHONE_CONFIRM_NUMBER", "0755")], &rest[..]].concat()).is_err());
     }
 
     #[test]

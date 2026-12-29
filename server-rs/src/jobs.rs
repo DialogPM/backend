@@ -87,12 +87,26 @@ pub async fn run_once(st: &AppState) {
         ("DELETE FROM registration_challenges WHERE expires_at < ? LIMIT ?", "registration challenges"),
         ("DELETE FROM username_reservations WHERE expires_at < ? LIMIT ?", "username reservations"),
         ("DELETE FROM account_restore_challenges WHERE expires_at < ? LIMIT ?", "restore challenges"),
+        ("DELETE FROM phone_confirmations WHERE expires_at < ? LIMIT ?", "phone confirmations"),
+        ("DELETE FROM envelopes WHERE expires_at < ? LIMIT ?", "short-lived envelopes"),
+        ("DELETE FROM public_stories WHERE expires_at < ? LIMIT ?", "public stories"),
     ] {
         match delete_batched(st, query, now).await {
             Ok(n) if n > 0 => debug!(count = n, what, "expired"),
             Ok(_) => {}
             Err(e) => warn!(error = %e, what, "expire failed"),
         }
+    }
+    match delete_batched(st, "DELETE FROM story_posts WHERE created_at < ? LIMIT ?", now - crate::api::stories::STORY_POSTS_KEEP_MS).await {
+        Ok(n) if n > 0 => debug!(count = n, "pruned the notes of story posts"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "prune the notes of story posts failed"),
+    }
+    let last_day = crate::metrics::day_of(now) - crate::api::deletion_reasons::KEEP_DAYS;
+    match delete_batched(st, "DELETE FROM deletion_reasons WHERE day <= ? LIMIT ?", last_day).await {
+        Ok(n) if n > 0 => debug!(count = n, "pruned the reasons of account deletions"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "prune the reasons of account deletions failed"),
     }
     let inactive_days = st.settings.get().inactive_device_days;
     if inactive_days > 0 {
@@ -198,6 +212,14 @@ pub async fn run_once(st: &AppState) {
         warn!(error = %e, "expire attachments failed");
         0
     });
+    // Those with a shorter lifetime of their own (stories).
+    let expired = expired
+        + expire_attachments(st, "SELECT id FROM attachments WHERE kind = ? AND expires_at < ? LIMIT ?", Some(KIND_MESSAGE), now)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "expire short-lived attachments failed");
+                0
+            });
     let stale = expire_attachments(
         st,
         "SELECT id FROM attachments WHERE state <> ? AND created_at < ? LIMIT ?",

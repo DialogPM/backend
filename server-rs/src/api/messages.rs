@@ -119,6 +119,10 @@ pub struct Envelope {
     /// Destination account (not serialized; the recipient knows who it is).
     #[serde(skip)]
     pub dest_account: String,
+    /// Not delivered after this (ms), when the sender gave it a lifetime of its own (not
+    /// serialized).
+    #[serde(skip)]
+    pub expires_at: Option<i64>,
 }
 
 impl Envelope {
@@ -168,6 +172,25 @@ pub struct SendRequest {
     /// the encrypted content).
     #[serde(default)]
     pub quiet: bool,
+    /// How long the message may wait for a device that is away, when that is less than the
+    /// server's `message_ttl_days` (a story and what belongs to it, which nobody should get
+    /// after a day). See [`envelope_expiry`].
+    #[serde(default)]
+    pub ttl_seconds: Option<i64>,
+}
+
+/// Shortest lifetime a sender may give a message: below it, a message would be lost to a phone
+/// that is out of reach for a moment.
+pub const MIN_ENVELOPE_TTL_SECONDS: i64 = 3600;
+
+/// When a message sent at `now` with this `ttl_seconds` stops being delivered; None: with the
+/// server's own limit only, which applies in any case.
+pub fn envelope_expiry(ttl_seconds: Option<i64>, now: i64) -> Result<Option<i64>, ApiError> {
+    match ttl_seconds {
+        None => Ok(None),
+        Some(s) if s <= 0 => Err(bad_request("ttl_seconds must be a positive integer")),
+        Some(s) => Ok(Some(now.saturating_add(s.max(MIN_ENVELOPE_TTL_SECONDS).saturating_mul(1000)))),
+    }
 }
 
 pub fn validate_content(content: &[u8]) -> Result<(), ApiError> {
@@ -250,6 +273,7 @@ pub async fn send_messages(
     charge_sender(st, sender, bytes)?;
 
     let server_ts = crate::now_millis();
+    let expires_at = envelope_expiry(req.ttl_seconds, server_ts)?;
     let mut tx = st.db.begin().await?;
     // A shared lock on the destination account row serializes against device changes
     // (login, unlink, recovery lock it exclusively).
@@ -301,6 +325,7 @@ pub async fn send_messages(
             server_timestamp: server_ts,
             content: m.content,
             dest_account: dest.clone(),
+            expires_at,
         })
         .collect();
     if !req.online {
@@ -385,9 +410,9 @@ pub async fn insert_envelopes(
     for batch in envs.chunks(ENVELOPE_INSERT_BATCH) {
         let mut sql = String::from(
             "INSERT INTO envelopes (id, account_id, device_id, type, source_account, source_device,
-             group_id, client_timestamp, server_timestamp, content) VALUES ",
+             group_id, client_timestamp, server_timestamp, content, expires_at) VALUES ",
         );
-        sql.push_str(&vec!["(?,?,?,?,?,?,?,?,?,?)"; batch.len()].join(","));
+        sql.push_str(&vec!["(?,?,?,?,?,?,?,?,?,?,?)"; batch.len()].join(","));
         let mut q = sqlx::query(&sql);
         for e in batch {
             q = q
@@ -400,7 +425,8 @@ pub async fn insert_envelopes(
                 .bind(&e.group_id)
                 .bind(e.timestamp)
                 .bind(e.server_timestamp)
-                .bind(&e.content);
+                .bind(&e.content)
+                .bind(e.expires_at);
         }
         q.execute(&mut **tx).await?;
     }
@@ -415,32 +441,35 @@ pub async fn fetch_envelopes(
     after_seq: i64,
     limit: i64,
 ) -> Result<Vec<(i64, Envelope)>, sqlx::Error> {
-    let rows = sqlx::query!(
-        "SELECT seq AS `seq: i64`, id AS `id: String`, type AS `type: i64`, source_account AS `source_account: String`, source_device AS `source_device: i64`, group_id AS `group_id: String`, client_timestamp, server_timestamp, content
-         FROM envelopes WHERE account_id = ? AND device_id = ? AND seq > ? ORDER BY seq LIMIT ?",
-        account,
-        device,
-        after_seq,
-        limit
+    // Those past the lifetime their sender gave them are left for jobs.rs to remove.
+    let rows = sqlx::query(
+        "SELECT seq, id, type, source_account, source_device, group_id, client_timestamp, server_timestamp, content, expires_at
+         FROM envelopes WHERE account_id = ? AND device_id = ? AND seq > ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY seq LIMIT ?",
     )
+    .bind(account)
+    .bind(device)
+    .bind(after_seq)
+    .bind(crate::now_millis())
+    .bind(limit)
     .fetch_all(db)
     .await?;
     Ok(rows
-        .into_iter()
+        .iter()
         .map(|r| {
             (
-                r.seq,
+                r.i64("seq"),
                 Envelope {
-                    id: r.id,
-                    kind: r.r#type,
-                    source_account: r.source_account,
-                    source_device: r.source_device,
+                    id: r.string("id"),
+                    kind: r.i64("type"),
+                    source_account: r.string("source_account"),
+                    source_device: r.i64("source_device"),
                     destination_device: device,
-                    group_id: r.group_id,
-                    timestamp: r.client_timestamp,
-                    server_timestamp: r.server_timestamp,
-                    content: r.content,
+                    group_id: r.opt_string("group_id"),
+                    timestamp: r.i64("client_timestamp"),
+                    server_timestamp: r.i64("server_timestamp"),
+                    content: r.bytes("content"),
                     dest_account: account.to_string(),
+                    expires_at: r.opt_i64("expires_at"),
                 },
             )
         })
@@ -584,6 +613,7 @@ mod tests {
             server_timestamp: 20,
             content,
             dest_account: "dest".into(),
+            expires_at: Some(30),
         }
     }
 
@@ -617,6 +647,19 @@ mod tests {
     }
 
     #[test]
+    fn lifetimes_of_messages() {
+        assert_eq!(envelope_expiry(None, 1_000).unwrap(), None);
+        assert_eq!(envelope_expiry(Some(86_400), 1_000).unwrap(), Some(86_401_000));
+        assert_eq!(envelope_expiry(Some(1), 1_000).unwrap(), Some(3_601_000), "never under an hour");
+        assert_eq!(envelope_expiry(Some(i64::MAX), 1_000).unwrap(), Some(i64::MAX));
+        assert!(envelope_expiry(Some(0), 1_000).is_err());
+        assert!(envelope_expiry(Some(-5), 1_000).is_err());
+        // Older apps do not send it.
+        let r: SendRequest = serde_json::from_str(r#"{"timestamp":1,"messages":[]}"#).unwrap();
+        assert_eq!(r.ttl_seconds, None);
+    }
+
+    #[test]
     fn content_bytes_adds_up() {
         assert_eq!(content_bytes(&[]), 0);
         assert_eq!(content_bytes(&[envelope(vec![0; 3]), envelope(vec![0; 40])]), 43);
@@ -633,6 +676,7 @@ mod tests {
                 "server_timestamp": 20, "content": "AQID"
             })
         );
+        assert!(v.get("expires_at").is_none());
         // The destination account stays on the server.
         assert!(v.get("dest_account").is_none());
     }

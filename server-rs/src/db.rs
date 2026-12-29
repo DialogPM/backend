@@ -140,6 +140,10 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (40, "0040_admin_actions.sql", include_str!("../migrations/0040_admin_actions.sql")),
     (41, "0041_attachment_uploads.sql", include_str!("../migrations/0041_attachment_uploads.sql")),
     (42, "0042_admin_push.sql", include_str!("../migrations/0042_admin_push.sql")),
+    (43, "0043_short_lived.sql", include_str!("../migrations/0043_short_lived.sql")),
+    (44, "0044_public_stories.sql", include_str!("../migrations/0044_public_stories.sql")),
+    (45, "0045_story_days_phone_moved.sql", include_str!("../migrations/0045_story_days_phone_moved.sql")),
+    (46, "0046_deletion_reasons.sql", include_str!("../migrations/0046_deletion_reasons.sql")),
 ];
 
 /// Parses a go-sql-driver style DSN (`user:pass@tcp(host:port)/db?params`) so existing

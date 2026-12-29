@@ -1011,6 +1011,7 @@ async fn send_tx(
             server_timestamp: server_ts,
             content: content.to_vec(),
             dest_account: account.clone(),
+            expires_at: None,
         })
         .collect();
     if !online {

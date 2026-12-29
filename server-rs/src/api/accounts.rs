@@ -1072,12 +1072,6 @@ pub async fn set_privacy(State(st): State<AppState>, p: Principal, body: Body) -
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
-struct AuthKeyRequest {
-    #[serde(default, with = "b64")]
-    auth_key: Vec<u8>,
-}
-
 /// The periods a user may choose for the deletion of their inactive account, in days
 /// (0 = never). New accounts start with [`DEFAULT_INACTIVE_DELETE_DAYS`].
 pub const INACTIVE_DELETE_CHOICES: [i64; 8] = [30, 60, 90, 365, 730, 1095, 1825, 0];
@@ -1112,17 +1106,42 @@ pub async fn set_inactive_deletion(State(st): State<AppState>, p: Principal, bod
     Ok(reply(StatusCode::OK, json!({"inactive_delete_days": days})))
 }
 
+#[derive(Deserialize)]
+struct DeleteAccountRequest {
+    #[serde(default, with = "b64")]
+    auth_key: Vec<u8>,
+    /// Why, for the apps that ask (deletion_reasons.rs). Of any type: a value that is not
+    /// understood is left out and the account is deleted all the same.
+    #[serde(default)]
+    reason: serde_json::Value,
+    #[serde(default)]
+    reason_comment: serde_json::Value,
+}
+
 pub async fn delete_account(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
-    let req: AuthKeyRequest = parse_json(body, MAX_JSON_BODY).await?;
+    let req: DeleteAccountRequest = parse_json(body, MAX_JSON_BODY).await?;
     verify_auth_key(&st, &st.db, &p.account, &req.auth_key, false).await?;
+    let why = match super::deletion_reasons::Answer::parse(&req.reason, &req.reason_comment) {
+        Some(answer) => super::deletion_reasons::prepare(&st.db, &p.account, p.device, answer)
+            .await
+            .inspect_err(|e| warn!(error = %e, "prepare the reason of a deletion failed"))
+            .ok(),
+        None => None,
+    };
     // Not tied to the request: the deletion completes even if the client goes away.
     let st2 = st.clone();
     tokio::spawn(async move {
-        delete_account_data(&st2, &p.account, Deletion::Requested { auth_key: &req.auth_key }).await
+        delete_account_data(&st2, &p.account, Deletion::Requested { auth_key: &req.auth_key }).await?;
+        crate::metrics::bump(crate::metrics::ACCOUNTS_DELETED_SELF, 1);
+        if let Some(row) = why {
+            if let Err(e) = super::deletion_reasons::store(&st2.db, &row).await {
+                warn!(error = %e, "store the reason of a deletion failed");
+            }
+        }
+        Ok::<(), ApiError>(())
     })
     .await
     .map_err(|e| internal_from("delete account task", e))??;
-    crate::metrics::bump(crate::metrics::ACCOUNTS_DELETED_SELF, 1);
     Ok(no_content())
 }
 
@@ -1360,39 +1379,59 @@ pub async fn verify_phone(State(st): State<AppState>, p: Principal, body: Body) 
         tx.commit().await?;
         return Err(invalid());
     }
-    let phone_hash = Sha256::digest(req.phone.as_bytes()).to_vec();
-    let displaced =
-        sqlx::query!("SELECT id AS `id: String` FROM accounts WHERE phone_hash = ? AND id <> ? FOR UPDATE", &phone_hash, &p.account)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(|r| r.id);
-    if let Some(displaced) = displaced {
-        sqlx::query!("UPDATE accounts SET phone = NULL, phone_hash = NULL WHERE id = ?", &displaced)
-            .execute(&mut *tx)
-            .await?;
-    }
-    // A verified number is findable by others (search box, their phone contacts) only once
-    // the owner turns that on with PUT /v1/account/discoverable: verifying it changes nothing.
-    sqlx::query("UPDATE accounts SET phone = ?, phone_hash = ? WHERE id = ?")
-        .bind(&req.phone)
-        .bind(&phone_hash)
-        .bind(&p.account)
-        .execute(&mut *tx)
-        .await?;
+    let displaced = set_verified_phone(&mut tx, &p.account, &req.phone).await?;
     sqlx::query!("DELETE FROM phone_codes WHERE account_id = ?", &p.account)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(displaced) = displaced {
+        announce_moved(&st, &displaced);
+    }
     Ok(no_content())
 }
 
+/// Makes `phone` the verified number of `account`, taking it from the account that had it. Used
+/// by every way of verifying a number: by SMS here, by message in api/phone_confirm.rs. Returns the
+/// account that had it, for [`announce_moved`]: it reads that its number is gone with its devices.
+pub(super) async fn set_verified_phone(tx: &mut Transaction<'_, MySql>, account: &str, phone: &str) -> Result<Option<String>, sqlx::Error> {
+    let phone_hash = Sha256::digest(phone.as_bytes()).to_vec();
+    let displaced =
+        sqlx::query!("SELECT id AS `id: String` FROM accounts WHERE phone_hash = ? AND id <> ? FOR UPDATE", &phone_hash, account)
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|r| r.id);
+    if let Some(displaced) = &displaced {
+        sqlx::query("UPDATE accounts SET phone = NULL, phone_hash = NULL, phone_moved_at = ? WHERE id = ?")
+            .bind(crate::now_millis())
+            .bind(displaced)
+            .execute(&mut **tx)
+            .await?;
+    }
+    // A verified number is findable by others (search box, their phone contacts) only once
+    // the owner turns that on with PUT /v1/account/discoverable: verifying it changes nothing.
+    sqlx::query("UPDATE accounts SET phone = ?, phone_hash = ?, phone_moved_at = NULL WHERE id = ?")
+        .bind(phone)
+        .bind(&phone_hash)
+        .bind(account)
+        .execute(&mut **tx)
+        .await?;
+    Ok(displaced)
+}
+
+/// Tells the connected devices of an account that another one confirmed its number.
+pub(super) fn announce_moved(st: &AppState, displaced: &str) {
+    st.hub.send_event(displaced, 0, &json!({"kind": "phone_moved"}));
+}
+
 pub async fn delete_phone(State(st): State<AppState>, p: Principal) -> ApiResult {
-    sqlx::query!("UPDATE accounts SET phone = NULL, phone_hash = NULL WHERE id = ?", &p.account)
+    sqlx::query("UPDATE accounts SET phone = NULL, phone_hash = NULL, phone_moved_at = NULL WHERE id = ?")
+        .bind(&p.account)
         .execute(&st.db)
         .await?;
     sqlx::query!("DELETE FROM phone_codes WHERE account_id = ?", &p.account)
         .execute(&st.db)
         .await?;
+    super::phone_confirm::forget(&st, &p.account).await?;
     Ok(no_content())
 }
 

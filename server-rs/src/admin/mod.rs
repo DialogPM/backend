@@ -10,11 +10,13 @@ pub mod attachments;
 pub mod auth;
 pub mod bots;
 pub mod call_reports;
+pub mod deletion_reasons;
 pub mod groups;
 pub mod logbuf;
 pub mod moderation;
 pub mod operator;
 pub mod push;
+pub mod stories;
 pub mod usernames;
 
 use std::collections::HashMap;
@@ -85,6 +87,7 @@ pub fn routes(st: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/admin/overview", get(overview))
         .route("/v1/admin/stats", get(stats))
+        .route("/v1/admin/deletion-reasons", get(deletion_reasons::get))
         .route("/v1/admin/countries", get(countries))
         .route("/v1/admin/platforms", get(platforms))
         .route("/v1/admin/groups", get(groups))
@@ -105,6 +108,12 @@ pub fn routes(st: &AppState) -> Router<AppState> {
         .route("/v1/admin/accounts/{id}/username/remove", post(usernames::remove))
         .route("/v1/admin/accounts/{id}/badge", post(operator::set_badge))
         .route("/v1/admin/accounts/{id}/unbadge", post(operator::remove_badge))
+        .route("/v1/admin/accounts/{id}/public-stories/allow", post(stories::allow))
+        .route("/v1/admin/accounts/{id}/public-stories/disallow", post(stories::disallow))
+        .route("/v1/admin/stories", get(stories::stats))
+        .route("/v1/admin/stories/authors", get(stories::authors))
+        .route("/v1/admin/stories/public", get(stories::public))
+        .route("/v1/admin/stories/{id}/delete", post(stories::delete))
         .route("/v1/admin/badges", get(operator::list_badges))
         .route("/v1/admin/notices", get(operator::list_notices).post(operator::publish_notice))
         .route("/v1/admin/notices/{id}/delete", post(operator::delete_notice))
@@ -1075,7 +1084,7 @@ async fn search_accounts(State(st): State<AppState>, RawQuery(q): RawQuery) -> A
 /// (platform_group_sql), comma-separated.
 const ACCOUNT_ROW_SQL: &str = concat!(
     "SELECT a.id, a.number, a.username, a.created_at, a.banned_at,
-        a.inactive_delete_days, a.last_active_at,
+        a.inactive_delete_days, a.last_active_at, a.public_stories,
         (SELECT COUNT(*) FROM devices d WHERE d.account_id = a.id) AS devices,
         (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.account_id = a.id) AS last_seen_at,
         (SELECT GROUP_CONCAT(DISTINCT ",
@@ -1100,6 +1109,8 @@ fn account_row_json(r: &sqlx::mysql::MySqlRow) -> Value {
         "last_active_at": r.i64("last_active_at").max(r.i64("created_at")),
         "inactive_delete_days": r.i64("inactive_delete_days"),
         "inactive_delete_at": inactive_delete_at(r),
+        // Marked by the operator (admin/stories.rs): its public stories are seen by everyone.
+        "public_stories": r.i64("public_stories") != 0,
     })
 }
 
@@ -1163,7 +1174,7 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .v;
     let extras = operator::account_extras(&st, &id).await?;
-    let inactivity = sqlx::query("SELECT inactive_delete_days, last_active_at, created_at, banned_at FROM accounts WHERE id = ?")
+    let inactivity = sqlx::query("SELECT inactive_delete_days, last_active_at, created_at, banned_at, public_stories FROM accounts WHERE id = ?")
         .bind(&id)
         .fetch_optional(&st.db)
         .await?
@@ -1183,6 +1194,7 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
             "last_active_at": inactivity.i64("last_active_at").max(inactivity.i64("created_at")),
             "inactive_delete_days": inactivity.i64("inactive_delete_days"),
             "inactive_delete_at": inactive_delete_at(&inactivity),
+            "public_stories": inactivity.i64("public_stories") != 0,
             "devices": devices,
             "aliases": aliases,
             "reports_against": against,
@@ -1269,13 +1281,18 @@ async fn get_settings(State(st): State<AppState>) -> ApiResult {
 }
 
 /// The settings, plus the read-only facts the panel needs to explain them: `sfu_configured`,
-/// whether a media server is configured at all (without one `calls_large_enabled` does nothing).
+/// whether a media server is configured at all (without one `calls_large_enabled` does nothing),
+/// and which of the message provider's secrets `phone_confirm_enabled` needs are set
+/// (`phone_confirm_verify_token_configured`, `phone_confirm_app_secret_configured`), never
+/// what they are.
 fn settings_reply(st: &AppState) -> Value {
     with_settings_facts(st.settings.describe(), &st.cfg)
 }
 
 fn with_settings_facts(mut settings: Value, cfg: &crate::config::Config) -> Value {
     settings["sfu_configured"] = (!cfg.sfu_url.is_empty()).into();
+    settings["phone_confirm_verify_token_configured"] = (!cfg.phone_confirm_verify_token.is_empty()).into();
+    settings["phone_confirm_app_secret_configured"] = (!cfg.phone_confirm_app_secret.is_empty()).into();
     settings
 }
 
@@ -1667,6 +1684,31 @@ mod tests {
         assert_eq!(some["calls_large_enabled"]["value"], false, "configured does not mean on");
         // It is not a setting: it cannot be written.
         assert!(crate::settings::validate_changes(&json!({"sfu_configured": true})).is_err());
+    }
+
+    /// The settings answer says which of the message provider's secrets are set, and never
+    /// contains them; the number is a setting like the others.
+    #[test]
+    fn settings_say_whether_the_provider_secrets_are_set() {
+        for (token, secret) in [("", ""), ("tok-3f9a", ""), ("", "sec-77c1"), ("tok-3f9a", "sec-77c1")] {
+            let cfg = crate::config::Config {
+                phone_confirm_number: "+15550000000".into(),
+                phone_confirm_verify_token: token.into(),
+                phone_confirm_app_secret: secret.into(),
+                ..Default::default()
+            };
+            let rt = crate::settings::Runtime::new(crate::settings::Settings::from_config(&cfg));
+            let v = with_settings_facts(rt.describe(), &cfg);
+            assert_eq!(v["phone_confirm_verify_token_configured"], !token.is_empty());
+            assert_eq!(v["phone_confirm_app_secret_configured"], !secret.is_empty());
+            assert_eq!(v["phone_confirm_number"], json!({"value": "+15550000000", "source": "env"}));
+            let text = v.to_string();
+            assert!(!text.contains("tok-3f9a") && !text.contains("sec-77c1"), "{text}");
+        }
+        // They are not settings: they cannot be written.
+        for name in ["phone_confirm_verify_token_configured", "phone_confirm_app_secret_configured", "phone_confirm_verify_token", "phone_confirm_app_secret"] {
+            assert!(crate::settings::validate_changes(&json!({ name: "x" })).is_err(), "{name}");
+        }
     }
 
     #[test]

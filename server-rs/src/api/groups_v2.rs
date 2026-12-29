@@ -926,6 +926,7 @@ pub async fn send(State(st): State<AppState>, p: Principal, body: Body) -> ApiRe
                 server_timestamp: server_ts,
                 content: req.content.clone(),
                 dest_account: account.clone(),
+                expires_at: None,
             })
             .collect();
         if !req.online {

@@ -12,6 +12,7 @@ use tracing::info;
 
 use super::{no_content, reply};
 use crate::auth::Principal;
+use crate::db::RowExt;
 use crate::error::{bad_request, not_found, unauthorized, ApiResult};
 use crate::state::AppState;
 use crate::validate::{b64, parse_json, validate_device_name, MAX_DEVICE_ID, MAX_JSON_BODY};
@@ -49,7 +50,9 @@ pub async fn list_devices(State(st): State<AppState>, p: Principal) -> ApiResult
             }
         })
         .collect();
-    Ok(reply(StatusCode::OK, json!({"devices": out})))
+    // When another account confirmed the number of this one, for the apps to say.
+    let moved = sqlx::query("SELECT phone_moved_at FROM accounts WHERE id = ?").bind(&p.account).fetch_optional(&st.db).await?.and_then(|r| r.opt_i64("phone_moved_at"));
+    Ok(reply(StatusCode::OK, json!({"devices": out, "phone_moved_at": moved})))
 }
 
 pub async fn delete_device(

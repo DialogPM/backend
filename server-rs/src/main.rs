@@ -7,6 +7,7 @@ mod admin_cli;
 mod api;
 mod auth;
 mod config;
+mod confirm_channel;
 mod db;
 mod geoip;
 mod error;

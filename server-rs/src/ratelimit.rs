@@ -279,6 +279,12 @@ pub struct Rules {
     pub phone_ip: Rule,
     /// Verification SMS sent by the whole server per day (each one costs money).
     pub sms_daily: Rule,
+    /// Phone confirmations by message (api/phone_confirm.rs) started per account.
+    pub phone_confirm_account: Rule,
+    /// The same per IP, all accounts together.
+    pub phone_confirm_ip: Rule,
+    /// Messages looked at for a code, per number that sent them: codes cannot be guessed at.
+    pub phone_confirm_sender: Rule,
     /// PUT /v1/vault/records per account.
     pub vault_put_account: Rule,
     /// GET /v1/vault/records per account.
@@ -347,6 +353,9 @@ impl Rules {
             sealed_keys_pair: Rule::new(20, min(60)),
             phone_ip: Rule::new(10, min(60)),
             sms_daily: Rule::new(2000, min(24 * 60)),
+            phone_confirm_account: Rule::new(10, min(60)),
+            phone_confirm_ip: Rule::new(30, min(60)),
+            phone_confirm_sender: Rule::new(20, min(60)),
             vault_put_account: Rule::new(120, min(1)),
             vault_get_account: Rule::new(240, min(1)),
             group_create_account: Rule::new(30, min(10)),
@@ -536,7 +545,9 @@ mod tests {
             ("group_create_ip", d.group_create_ip), ("provision_poll_ip", d.provision_poll_ip),
             ("zk_credentials_account", d.zk_credentials_account),
             ("bot_api", d.bot_api), ("bot_photo", d.bot_photo), ("sealed_keys_pair", d.sealed_keys_pair),
-            ("phone_ip", d.phone_ip), ("sms_daily", d.sms_daily), ("vault_put_account", d.vault_put_account),
+            ("phone_ip", d.phone_ip), ("sms_daily", d.sms_daily),
+            ("phone_confirm_account", d.phone_confirm_account), ("phone_confirm_ip", d.phone_confirm_ip),
+            ("phone_confirm_sender", d.phone_confirm_sender), ("vault_put_account", d.vault_put_account),
             ("vault_get_account", d.vault_get_account), ("group_create_account", d.group_create_account),
             ("sealed_pair", d.sealed_pair), ("username_change_account", d.username_change_account),
         ] {

@@ -104,6 +104,28 @@ struct CreateRequest {
     /// It will be sent in pieces (api/attachment_uploads.rs).
     #[serde(default, deserialize_with = "null_default")]
     resumable: bool,
+    /// Kept for this long only (kind "message"), when that is less than
+    /// CHATAPP_ATTACHMENT_TTL_DAYS: the photo of a story. See [`attachment_expiry`].
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+}
+
+/// Shortest lifetime of an attachment: the daily quota counts what was created in the last 24
+/// hours, so nothing may be gone before that.
+const MIN_ATTACHMENT_TTL_SECONDS: i64 = 24 * 3600;
+
+/// When an attachment created at `now` with this `ttl_seconds` stops being served; None: with
+/// the server's own limit, which applies in any case. Only the photos of stories have one: they
+/// are refused while stories are off. (The envelopes with a `ttl_seconds` are not, api/messages.rs:
+/// an author takes a story back with them.)
+fn attachment_expiry(ttl_seconds: Option<i64>, kind: &str, stories: bool, now: i64) -> Result<Option<i64>, ApiError> {
+    match ttl_seconds {
+        None => Ok(None),
+        Some(_) if kind != KIND_MESSAGE => Err(bad_request("ttl_seconds is for kind message")),
+        Some(s) if s <= 0 => Err(bad_request("ttl_seconds must be a positive integer")),
+        Some(_) if !stories => Err(forbidden("stories are turned off on this server")),
+        Some(s) => Ok(Some(now.saturating_add(s.max(MIN_ATTACHMENT_TTL_SECONDS).saturating_mul(1000)))),
+    }
 }
 
 pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> ApiResult {
@@ -121,6 +143,8 @@ pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> Api
     if req.kind == KIND_AVATAR && size > MAX_AVATAR_BYTES {
         return Err(too_large("avatar exceeds the avatar size limit"));
     }
+    let now = crate::now_millis();
+    let expires_at = attachment_expiry(req.ttl_seconds, &req.kind, st.settings.get().stories_enabled, now)?;
     // The account row is locked while the quota is checked and the slot inserted, so that
     // parallel requests cannot each see the same remaining quota.
     let mut tx = st.db.begin().await?;
@@ -160,8 +184,7 @@ pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> Api
         }
     }
     let id = ids::new_attachment_id();
-    let now = crate::now_millis();
-    sqlx::query("INSERT INTO attachments (id, owner_id, kind, size, state, created_at, upload_device) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO attachments (id, owner_id, kind, size, state, created_at, upload_device, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&p.account)
         .bind(&req.kind)
@@ -169,6 +192,7 @@ pub async fn create(State(st): State<AppState>, p: Principal, body: Body) -> Api
         .bind(ATTACHMENT_CREATED)
         .bind(now)
         .bind(req.resumable.then_some(p.device))
+        .bind(expires_at)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -331,9 +355,10 @@ pub async fn download(
     headers: HeaderMap,
 ) -> ApiResult {
     let id = path_attachment_id(&id)?;
-    let size = sqlx::query("SELECT size FROM attachments WHERE id = ? AND state = ?")
+    let size = sqlx::query("SELECT size FROM attachments WHERE id = ? AND state = ? AND (expires_at IS NULL OR expires_at > ?)")
         .bind(&id)
         .bind(ATTACHMENT_UPLOADED)
+        .bind(crate::now_millis())
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(|| not_found("unknown attachment"))?
@@ -454,6 +479,21 @@ mod tests {
         assert_eq!(transfer_timeout(60 * (64 << 10)), Duration::from_secs(360));
         // 100 MiB at 64 KiB/s.
         assert_eq!(transfer_timeout(100 << 20), Duration::from_secs(300 + 1600));
+    }
+
+    #[test]
+    fn lifetimes_of_attachments() {
+        let day = 86_400_000;
+        assert_eq!(attachment_expiry(None, KIND_MESSAGE, true, 5).unwrap(), None);
+        assert_eq!(attachment_expiry(None, KIND_AVATAR, true, 5).unwrap(), None);
+        assert_eq!(attachment_expiry(Some(86_400), KIND_MESSAGE, true, 5).unwrap(), Some(day + 5));
+        assert_eq!(attachment_expiry(Some(60), KIND_MESSAGE, true, 5).unwrap(), Some(day + 5), "the daily quota still sees it");
+        assert_eq!(attachment_expiry(Some(2 * 86_400), KIND_MESSAGE, true, 5).unwrap(), Some(2 * day + 5));
+        assert!(attachment_expiry(Some(86_400), KIND_AVATAR, true, 5).is_err());
+        assert!(attachment_expiry(Some(0), KIND_MESSAGE, true, 5).is_err());
+        // Stories off: ordinary attachments only.
+        assert_eq!(attachment_expiry(None, KIND_MESSAGE, false, 5).unwrap(), None);
+        assert_eq!(attachment_expiry(Some(86_400), KIND_MESSAGE, false, 5).unwrap_err().status, StatusCode::FORBIDDEN);
     }
 
     #[test]

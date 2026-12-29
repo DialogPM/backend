@@ -13,6 +13,7 @@ pub mod attachments;
 pub mod bots;
 pub mod calls;
 pub mod cors;
+pub mod deletion_reasons;
 pub mod devices;
 pub mod directory;
 pub mod fresh_auth;
@@ -26,10 +27,12 @@ pub mod keys;
 pub mod messages;
 pub mod operator;
 pub mod passkeys;
+pub mod phone_confirm;
 pub mod provisioning;
 pub mod push;
 pub mod sealed;
 pub mod security;
+pub mod stories;
 pub mod totp;
 pub mod transfers;
 pub mod username;
@@ -116,6 +119,12 @@ pub fn router(st: AppState) -> Router {
             post(accounts::set_phone).delete(accounts::delete_phone),
         )
         .route("/v1/account/phone/verify", post(accounts::verify_phone))
+        // Confirming a phone number by a message the user sends (optional).
+        .route(
+            "/v1/account/phone/confirm",
+            post(phone_confirm::start).get(phone_confirm::status).delete(phone_confirm::cancel),
+        )
+        .route("/v1/phone-confirm/webhook", get(phone_confirm::webhook_check).post(phone_confirm::webhook))
         .route("/v1/account/discoverable", put(accounts::set_discoverable))
         .route(
             "/v1/account/inactive-deletion",
@@ -203,6 +212,11 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/notices", get(operator::notices))
         .route("/v1/notices/read", post(operator::notices_read))
         .route("/v1/notices/{id}/media", get(operator::notice_media))
+        // Public stories, and the note that an account posted a story.
+        .route("/v1/stories/public", get(stories::list_public).post(stories::post_public))
+        .route("/v1/stories/public/{id}", delete(stories::delete_public))
+        .route("/v1/stories/public/{id}/view", post(stories::view_public))
+        .route("/v1/stories/posted", post(stories::posted))
         // Bots (section 22): the owner's bots, talking to a bot, and the Bot API.
         .route("/v1/bots", post(bots::create).get(bots::list))
         .route("/v1/bots/username/{username}", get(bots::by_username))
@@ -471,7 +485,19 @@ async fn info(State(st): State<AppState>) -> Response {
         "version": VERSION,
         "registration_enabled": s.registration_enabled,
         "phone_verification_enabled": st.sms.is_some(),
+        // A number can be confirmed by a message the user sends to `phone_confirm_number`
+        // (POST /v1/account/phone/confirm). Apps treat missing keys as off.
+        "phone_confirm_enabled": s.phone_confirm(&st.cfg),
+        "phone_confirm_number": s.phone_confirm(&st.cfg).then(|| crate::settings::format_phone(s.phone_confirm_number)),
         "max_attachment_bytes": s.attachment_max_bytes,
+        // Admin setting, off by default: the apps offer stories. It also says that messages and
+        // attachments take "ttl_seconds", without which the copies of a story would stay here
+        // for as long as any message. Apps treat a missing key as off.
+        "stories_enabled": s.stories_enabled,
+        // Stories for everyone, of the accounts the operator marked (GET /v1/stories/public),
+        // and POST /v1/stories/posted. Apps treat missing keys as off.
+        "public_stories": s.stories_enabled,
+        "story_reports": s.stories_enabled,
         // POST /v1/attachments takes "resumable" (api/attachment_uploads.rs). Apps treat a
         // missing key as false and send the attachment in one piece.
         "attachment_resumable": true,

@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use sqlx::MySqlPool;
 
 use crate::config::Config;
+use crate::validate::valid_phone;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -48,6 +49,14 @@ pub struct Settings {
     /// issued, so every group call stays peer to peer. On has no effect without a media
     /// server configured ([`Settings::large_calls`]).
     pub calls_large_enabled: bool,
+    /// Stories: announced in `/v1/info` (`stories_enabled`); while off the apps show nothing of
+    /// them and no photo of a story is taken (api/attachments.rs). Off unless turned on.
+    pub stories_enabled: bool,
+    /// Phone numbers can be confirmed by a message the user sends (api/phone_confirm.rs). Off
+    /// unless turned on; without effect while it is not configured ([`Settings::phone_confirm`]).
+    pub phone_confirm_enabled: bool,
+    /// The operator's number those messages are sent to, packed by [`parse_phone`]; 0 = none.
+    pub phone_confirm_number: i64,
     /// Defaults of two per-device call settings of the mobile apps, announced in `/v1/info`
     /// (`defaults`); an app follows them until its user chooses for themself. Whether the
     /// phone's call screen and call notifications show who is calling (off: only the app's
@@ -121,6 +130,25 @@ pub fn format_version(n: i64) -> String {
     format!("{}.{}.{}", n / 100_000_000, n / 10_000 % 10_000, n % 10_000)
 }
 
+/// An E.164 number ("+15550000000") as its digits; "" is 0. None when malformed.
+pub fn parse_phone(v: &str) -> Option<i64> {
+    if v.is_empty() {
+        return Some(0);
+    }
+    if !valid_phone(v) {
+        return None;
+    }
+    v[1..].parse().ok()
+}
+
+/// The inverse of [`parse_phone`].
+pub fn format_phone(n: i64) -> String {
+    if n <= 0 {
+        return String::new();
+    }
+    format!("+{n}")
+}
+
 impl Settings {
     /// `client_versions` of `/v1/info`: {platform: {"latest", "min"}} with only what is set,
     /// None when nothing is announced.
@@ -149,6 +177,17 @@ impl Settings {
         self.calls_large_enabled && !cfg.sfu_url.is_empty()
     }
 
+    /// Whether everything a confirmation by message needs is set: the number, here or in the
+    /// environment, and the provider's secrets, in the environment only.
+    pub fn phone_confirm_configured(&self, cfg: &Config) -> bool {
+        self.phone_confirm_number > 0 && cfg.phone_confirm_secrets()
+    }
+
+    /// Whether confirming a phone number by message is offered: configured, and turned on.
+    pub fn phone_confirm(&self, cfg: &Config) -> bool {
+        self.phone_confirm_enabled && self.phone_confirm_configured(cfg)
+    }
+
     /// `defaults` of `/v1/info`: the defaults of the apps' per-device settings. Always
     /// present, every key included.
     pub fn app_defaults_json(&self) -> Value {
@@ -175,13 +214,17 @@ impl Settings {
             calls_relay_strangers: false,
             calls_relay_policy: RelayPolicy::User,
             calls_large_enabled: c.calls_large_enabled,
+            stories_enabled: c.stories_enabled,
+            phone_confirm_enabled: c.phone_confirm_enabled,
+            // Checked when the configuration was read.
+            phone_confirm_number: parse_phone(&c.phone_confirm_number).unwrap_or(0),
             default_call_show_caller: true,
             default_call_system_history: true,
         }
     }
 }
 
-pub const NAMES: [&str; 21] = [
+pub const NAMES: [&str; 24] = [
     "registration_enabled",
     "pow_bits",
     "max_devices",
@@ -201,6 +244,9 @@ pub const NAMES: [&str; 21] = [
     "calls_relay_strangers",
     "calls_relay_policy",
     "calls_large_enabled",
+    "stories_enabled",
+    "phone_confirm_enabled",
+    "phone_confirm_number",
     "default_call_show_caller",
     "default_call_system_history",
 ];
@@ -244,6 +290,13 @@ pub fn validate_changes(body: &Value) -> Result<Vec<Change>, String> {
             out.push((name, Some(Value::String(format_version(n)))));
             continue;
         }
+        if name == "phone_confirm_number" {
+            let text = v.as_str().map(str::trim).ok_or_else(|| format!("{name} must be a string"))?;
+            let n = parse_phone(text).ok_or_else(|| format!("{name} must be in E.164 format (+15550000000), or empty"))?;
+            // Empty is a reset: there is no "no number" on top of the env value.
+            out.push((name, (n > 0).then(|| Value::String(format_phone(n)))));
+            continue;
+        }
         if name == "calls_relay_policy" {
             let p = v.as_str().and_then(RelayPolicy::parse).ok_or_else(|| format!("{name} must be \"user\", \"direct\" or \"relay\""))?;
             out.push((name, Some(Value::String(p.as_str().into()))));
@@ -276,12 +329,18 @@ fn apply(s: &mut Settings, name: &str, v: &Value) -> bool {
         ("pow_adaptive", Value::Bool(b)) => s.pow_adaptive = *b,
         ("calls_relay_strangers", Value::Bool(b)) => s.calls_relay_strangers = *b,
         ("calls_large_enabled", Value::Bool(b)) => s.calls_large_enabled = *b,
+        ("stories_enabled", Value::Bool(b)) => s.stories_enabled = *b,
+        ("phone_confirm_enabled", Value::Bool(b)) => s.phone_confirm_enabled = *b,
         ("default_call_show_caller", Value::Bool(b)) => s.default_call_show_caller = *b,
         ("default_call_system_history", Value::Bool(b)) => s.default_call_system_history = *b,
         ("pow_adaptive_threshold", v) if v.is_i64() => s.pow_adaptive_threshold = v.as_i64().unwrap_or_default(),
         ("pow_adaptive_max_bits", v) if v.is_i64() => s.pow_adaptive_max_bits = v.as_i64().unwrap_or_default(),
         ("calls_relay_policy", Value::String(text)) => match RelayPolicy::parse(text) {
             Some(p) => s.calls_relay_policy = p,
+            None => return false,
+        },
+        ("phone_confirm_number", Value::String(text)) => match parse_phone(text) {
+            Some(n) => s.phone_confirm_number = n,
             None => return false,
         },
         (name, Value::String(text)) => match (VERSION_NAMES.iter().position(|n| *n == name), parse_version(text)) {
@@ -409,6 +468,9 @@ fn value_of(s: &Settings, name: &str) -> Value {
         "calls_relay_strangers" => Value::Bool(s.calls_relay_strangers),
         "calls_relay_policy" => Value::String(s.calls_relay_policy.as_str().into()),
         "calls_large_enabled" => Value::Bool(s.calls_large_enabled),
+        "stories_enabled" => Value::Bool(s.stories_enabled),
+        "phone_confirm_enabled" => Value::Bool(s.phone_confirm_enabled),
+        "phone_confirm_number" => Value::String(format_phone(s.phone_confirm_number)),
         "default_call_show_caller" => Value::Bool(s.default_call_show_caller),
         "default_call_system_history" => Value::Bool(s.default_call_system_history),
         "pow_adaptive_threshold" => s.pow_adaptive_threshold.into(),
@@ -609,6 +671,74 @@ mod tests {
         assert_eq!(rt.describe()["calls_large_enabled"], json!({"value": true, "source": "env"}));
         rt.apply_changes(&validate_changes(&json!({"calls_large_enabled": false})).unwrap());
         assert!(!rt.get().large_calls(&with_sfu));
+    }
+
+    /// Stories are off until turned on, by the environment or by an admin, whose word wins.
+    #[test]
+    fn stories() {
+        let change = |v: Value| validate_changes(&json!({"stories_enabled": v}));
+        assert!(change(json!("true")).is_err() && change(json!(1)).is_err());
+        for env in [false, true] {
+            let rt = Runtime::new(Settings::from_config(&Config { stories_enabled: env, ..Config::default() }));
+            assert_eq!(rt.describe()["stories_enabled"], json!({"value": env, "source": "env"}));
+            rt.apply_changes(&change(json!(!env)).unwrap());
+            assert_eq!(rt.get().stories_enabled, !env);
+            assert_eq!(rt.describe()["stories_enabled"], json!({"value": !env, "source": "override"}));
+            rt.apply_changes(&change(Value::Null).unwrap());
+            assert_eq!(rt.get().stories_enabled, env);
+        }
+        assert!(!Settings::from_config(&Config::default()).stories_enabled);
+    }
+
+    /// Confirming a number by message is off until turned on, and never offered unconfigured.
+    #[test]
+    fn phone_confirm() {
+        let set = Config {
+            phone_confirm_number: "+15550000000".into(),
+            phone_confirm_verify_token: "t".into(),
+            phone_confirm_app_secret: "s".into(),
+            ..Config::default()
+        };
+        let rt = Runtime::new(Settings::from_config(&set));
+        assert!(!rt.get().phone_confirm(&set));
+        rt.apply_changes(&validate_changes(&json!({"phone_confirm_enabled": true})).unwrap());
+        assert!(rt.get().phone_confirm(&set));
+        assert!(!rt.get().phone_confirm(&Config::default()), "no secrets");
+        assert_eq!(rt.describe()["phone_confirm_enabled"], json!({"value": true, "source": "override"}));
+        rt.apply_changes(&validate_changes(&json!({"phone_confirm_enabled": null})).unwrap());
+        assert!(!rt.get().phone_confirm(&set));
+    }
+
+    /// The number is an E.164 number; an admin's takes the place of the environment's, and
+    /// null or "" goes back to that one, or to none.
+    #[test]
+    fn phone_confirm_number() {
+        let change = |v: Value| validate_changes(&json!({"phone_confirm_number": v}));
+        for bad in [json!("0755123456"), json!("15550000001"), json!("+0555000001"), json!("+123456"), json!("+1234567890123456"), json!("+1555 000 0001"), json!("+1555000000a"), json!("+"), json!(15550000001i64), json!(true), json!(["+15550000001"])] {
+            assert!(change(bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(change(json!(" +15550000001 ")).unwrap(), [("phone_confirm_number", Some(json!("+15550000001")))]);
+        for reset in [Value::Null, json!(""), json!("  ")] {
+            assert_eq!(change(reset).unwrap(), [("phone_confirm_number", None)]);
+        }
+        for n in ["", "+1234567", "+999999999999999"] {
+            assert_eq!(format_phone(parse_phone(n).unwrap()), n);
+        }
+
+        let secrets = Config { phone_confirm_enabled: true, phone_confirm_verify_token: "t".into(), phone_confirm_app_secret: "s".into(), ..Config::default() };
+        for env_number in ["", "+15550000000"] {
+            let cfg = Config { phone_confirm_number: env_number.into(), ..secrets.clone() };
+            let rt = Runtime::new(Settings::from_config(&cfg));
+            assert_eq!(rt.describe()["phone_confirm_number"], json!({"value": env_number, "source": "env"}));
+            assert_eq!(rt.get().phone_confirm(&cfg), !env_number.is_empty(), "not offered without a number");
+            for reset in [Value::Null, json!("")] {
+                rt.apply_changes(&change(json!("+15550000001")).unwrap());
+                assert_eq!(rt.describe()["phone_confirm_number"], json!({"value": "+15550000001", "source": "override"}));
+                assert!(rt.get().phone_confirm(&cfg), "the admin's number is enough");
+                rt.apply_changes(&change(reset).unwrap());
+                assert_eq!(rt.describe()["phone_confirm_number"], json!({"value": env_number, "source": "env"}));
+            }
+        }
     }
 
     /// The defaults announced to the apps are on until an admin turns them off, follow the
