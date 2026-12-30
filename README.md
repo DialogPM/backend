@@ -240,6 +240,10 @@ Notes:
     closes its WebSockets within 10 minutes. Data is kept; lift a ban with
     `UPDATE accounts SET banned_at = NULL` (the user then logs in again).
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md); a first pull request asks you to sign the [CLA](CLA.md).
+
 ## License
 
 [GNU Affero General Public License v3.0](LICENSE).
