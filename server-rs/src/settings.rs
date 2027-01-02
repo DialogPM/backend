@@ -3,15 +3,16 @@
 //! and applied at startup, so they survive restarts. Handlers read the current values with
 //! `st.settings.get()`.
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Map, Value};
 use sqlx::MySqlPool;
 
+use crate::call_rules::{self, VideoModel};
 use crate::config::Config;
 use crate::validate::valid_phone;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub registration_enabled: bool,
     /// Leading zero bits required by the registration proof-of-work; 0 disables it.
@@ -65,6 +66,20 @@ pub struct Settings {
     /// Whether calls appear in the phone's own call history, from where they can be called
     /// back. On unless an admin turns it off.
     pub default_call_system_history: bool,
+    /// How the apps behave in calls, announced in `/v1/info` (`call_rules`). A phone that is
+    /// called gets its connection ready while it rings. On unless an admin turns it off.
+    pub calls_prepare_ringing: bool,
+    /// The caller sends its addresses while the other side rings, not after the answer. On unless
+    /// an admin turns it off.
+    pub calls_early_candidates: bool,
+    /// Phones that send video with restrictions, by model (call_rules.rs). None by default.
+    pub calls_video_models: Arc<[VideoModel]>,
+    /// Phones that take the echo out in software, by model. None by default.
+    pub calls_echo_models: Arc<[String]>,
+    /// The apps offer calls without captures. On unless an admin turns it off.
+    pub calls_no_capture: bool,
+    /// Seconds someone in a conference has to agree to be recorded.
+    pub calls_consent_seconds: i64,
 }
 
 /// Who decides whether calls go through the TURN relay only (`calls_relay_policy`).
@@ -197,6 +212,18 @@ impl Settings {
         })
     }
 
+    /// `call_rules` of `/v1/info`. Always present, every key included.
+    pub fn call_rules_json(&self) -> Value {
+        json!({
+            "prepare_ringing": self.calls_prepare_ringing,
+            "early_candidates": self.calls_early_candidates,
+            "video_models": call_rules::video_models_json(&self.calls_video_models),
+            "echo_models": *self.calls_echo_models,
+            "no_capture": self.calls_no_capture,
+            "consent_seconds": self.calls_consent_seconds,
+        })
+    }
+
     pub fn from_config(c: &Config) -> Settings {
         Settings {
             registration_enabled: c.registration_enabled,
@@ -220,11 +247,17 @@ impl Settings {
             phone_confirm_number: parse_phone(&c.phone_confirm_number).unwrap_or(0),
             default_call_show_caller: true,
             default_call_system_history: true,
+            calls_prepare_ringing: true,
+            calls_early_candidates: true,
+            calls_video_models: Arc::new([]),
+            calls_echo_models: Arc::new([]),
+            calls_no_capture: true,
+            calls_consent_seconds: 30,
         }
     }
 }
 
-pub const NAMES: [&str; 24] = [
+pub const NAMES: [&str; 30] = [
     "registration_enabled",
     "pow_bits",
     "max_devices",
@@ -249,6 +282,12 @@ pub const NAMES: [&str; 24] = [
     "phone_confirm_number",
     "default_call_show_caller",
     "default_call_system_history",
+    "calls_prepare_ringing",
+    "calls_early_candidates",
+    "calls_video_models",
+    "calls_echo_models",
+    "calls_no_capture",
+    "calls_consent_seconds",
 ];
 
 /// Inclusive range of the integer settings an admin may set.
@@ -262,6 +301,7 @@ pub fn range(name: &str) -> Option<(i64, i64)> {
         "message_ttl_days" => (1, 365),
         "pow_adaptive_threshold" => (10, 100_000),
         "pow_adaptive_max_bits" => (0, 28),
+        "calls_consent_seconds" => (10, 120),
         _ => return None,
     })
 }
@@ -302,6 +342,14 @@ pub fn validate_changes(body: &Value) -> Result<Vec<Change>, String> {
             out.push((name, Some(Value::String(p.as_str().into()))));
             continue;
         }
+        if name == "calls_video_models" {
+            out.push((name, Some(call_rules::video_models_json(&call_rules::parse_video_models(v)?))));
+            continue;
+        }
+        if name == "calls_echo_models" {
+            out.push((name, Some(call_rules::parse_echo_models(v)?.into())));
+            continue;
+        }
         let value = match range(name) {
             None => Value::Bool(v.as_bool().ok_or_else(|| format!("{name} must be a boolean"))?),
             Some((min, max)) => {
@@ -335,6 +383,18 @@ fn apply(s: &mut Settings, name: &str, v: &Value) -> bool {
         ("default_call_system_history", Value::Bool(b)) => s.default_call_system_history = *b,
         ("pow_adaptive_threshold", v) if v.is_i64() => s.pow_adaptive_threshold = v.as_i64().unwrap_or_default(),
         ("pow_adaptive_max_bits", v) if v.is_i64() => s.pow_adaptive_max_bits = v.as_i64().unwrap_or_default(),
+        ("calls_prepare_ringing", Value::Bool(b)) => s.calls_prepare_ringing = *b,
+        ("calls_early_candidates", Value::Bool(b)) => s.calls_early_candidates = *b,
+        ("calls_no_capture", Value::Bool(b)) => s.calls_no_capture = *b,
+        ("calls_consent_seconds", v) if v.is_i64() => s.calls_consent_seconds = v.as_i64().unwrap_or_default(),
+        ("calls_video_models", v) => match call_rules::parse_video_models(v) {
+            Ok(models) => s.calls_video_models = models.into(),
+            Err(_) => return false,
+        },
+        ("calls_echo_models", v) => match call_rules::parse_echo_models(v) {
+            Ok(models) => s.calls_echo_models = models.into(),
+            Err(_) => return false,
+        },
         ("calls_relay_policy", Value::String(text)) => match RelayPolicy::parse(text) {
             Some(p) => s.calls_relay_policy = p,
             None => return false,
@@ -365,12 +425,12 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(env: Settings) -> Runtime {
-        Runtime { env, cur: RwLock::new(Current { values: env, overridden: Vec::new() }) }
+        Runtime { env: env.clone(), cur: RwLock::new(Current { values: env, overridden: Vec::new() }) }
     }
 
     /// The current values (copy).
     pub fn get(&self) -> Settings {
-        self.cur.read().unwrap().values
+        self.cur.read().unwrap().values.clone()
     }
 
     /// Applies validated changes in memory (after they were stored).
@@ -473,6 +533,12 @@ fn value_of(s: &Settings, name: &str) -> Value {
         "phone_confirm_number" => Value::String(format_phone(s.phone_confirm_number)),
         "default_call_show_caller" => Value::Bool(s.default_call_show_caller),
         "default_call_system_history" => Value::Bool(s.default_call_system_history),
+        "calls_prepare_ringing" => Value::Bool(s.calls_prepare_ringing),
+        "calls_early_candidates" => Value::Bool(s.calls_early_candidates),
+        "calls_video_models" => call_rules::video_models_json(&s.calls_video_models),
+        "calls_echo_models" => json!(*s.calls_echo_models),
+        "calls_no_capture" => Value::Bool(s.calls_no_capture),
+        "calls_consent_seconds" => s.calls_consent_seconds.into(),
         "pow_adaptive_threshold" => s.pow_adaptive_threshold.into(),
         "pow_adaptive_max_bits" => s.pow_adaptive_max_bits.into(),
         name => match VERSION_NAMES.iter().position(|n| *n == name) {
@@ -631,6 +697,43 @@ mod tests {
         rt.apply_changes(&validate_changes(&json!({"calls_relay_policy": "direct"})).unwrap());
         rt.apply_changes(&validate_changes(&json!({"calls_relay_policy": null})).unwrap());
         assert_eq!(rt.describe()["calls_relay_policy"], json!({"value": "user", "source": "env"}), "reset goes back to the users' choice");
+    }
+
+    /// The rules of calls are what the apps do by themselves until an admin changes them, and
+    /// `/v1/info` has every one of them.
+    #[test]
+    fn call_rules() {
+        let rt = Runtime::new(env());
+        let defaults = json!({"prepare_ringing": true, "early_candidates": true, "video_models": [], "echo_models": [], "no_capture": true, "consent_seconds": 30});
+        assert_eq!(rt.get().call_rules_json(), defaults);
+        assert_eq!(rt.describe()["calls_video_models"], json!({"value": [], "source": "env"}));
+        assert_eq!(rt.describe()["calls_consent_seconds"], json!({"value": 30, "source": "env"}));
+
+        let ok = |v: Value| validate_changes(&v).is_ok();
+        for name in ["calls_prepare_ringing", "calls_early_candidates", "calls_no_capture"] {
+            assert!(ok(json!({ name: false })) && ok(json!({ name: null })));
+            assert!(!ok(json!({ name: 0 })) && !ok(json!({ name: "off" })));
+        }
+        assert!(ok(json!({"calls_consent_seconds": 10})) && ok(json!({"calls_consent_seconds": 120})));
+        for bad in [json!(9), json!(121), json!(30.5), json!("30")] {
+            assert!(!ok(json!({"calls_consent_seconds": bad})), "{bad}");
+        }
+        assert!(!ok(json!({"calls_video_models": ["x"]})) && !ok(json!({"calls_echo_models": "x"})));
+        assert!(!ok(json!({"calls_no_capture": false, "calls_echo_models": ["a*b"]})), "one wrong value refuses the change");
+
+        let change = json!({
+            "calls_prepare_ringing": false, "calls_early_candidates": false, "calls_no_capture": false, "calls_consent_seconds": 60,
+            "calls_video_models": [{"model": "SM-A12*", "no_vp9": true}], "calls_echo_models": [" Pixel 8 "],
+        });
+        rt.apply_changes(&validate_changes(&change).unwrap());
+        assert_eq!(
+            rt.get().call_rules_json(),
+            json!({"prepare_ringing": false, "early_candidates": false, "video_models": [{"model": "SM-A12*", "no_vp9": true, "start": null}], "echo_models": ["Pixel 8"], "no_capture": false, "consent_seconds": 60})
+        );
+        assert_eq!(rt.describe()["calls_echo_models"], json!({"value": ["Pixel 8"], "source": "override"}));
+        let reset: Map<String, Value> = change.as_object().unwrap().keys().map(|k| (k.clone(), Value::Null)).collect();
+        rt.apply_changes(&validate_changes(&Value::Object(reset)).unwrap());
+        assert_eq!(rt.get(), env());
     }
 
     /// Large calls are off until an admin turns them on, and are never offered without a

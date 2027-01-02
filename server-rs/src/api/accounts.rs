@@ -1401,14 +1401,15 @@ pub(super) async fn set_verified_phone(tx: &mut Transaction<'_, MySql>, account:
             .await?
             .map(|r| r.id);
     if let Some(displaced) = &displaced {
-        sqlx::query("UPDATE accounts SET phone = NULL, phone_hash = NULL, phone_moved_at = ? WHERE id = ?")
+        sqlx::query("UPDATE accounts SET phone = NULL, phone_hash = NULL, phone_lang = NULL, phone_moved_at = ? WHERE id = ?")
             .bind(crate::now_millis())
             .bind(displaced)
             .execute(&mut **tx)
             .await?;
     }
-    // A verified number is findable by others (search box, their phone contacts) only once
-    // the owner turns that on with PUT /v1/account/discoverable: verifying it changes nothing.
+    // A verified number is findable by others (search box, their phone contacts) only while
+    // `discoverable_by_phone` is on (PUT /v1/account/discoverable). Storing it here changes
+    // nothing; confirming by message turns it on (api/phone_confirm.rs).
     sqlx::query("UPDATE accounts SET phone = ?, phone_hash = ?, phone_moved_at = NULL WHERE id = ?")
         .bind(phone)
         .bind(&phone_hash)
@@ -1424,7 +1425,7 @@ pub(super) fn announce_moved(st: &AppState, displaced: &str) {
 }
 
 pub async fn delete_phone(State(st): State<AppState>, p: Principal) -> ApiResult {
-    sqlx::query("UPDATE accounts SET phone = NULL, phone_hash = NULL, phone_moved_at = NULL WHERE id = ?")
+    sqlx::query("UPDATE accounts SET phone = NULL, phone_hash = NULL, phone_lang = NULL, phone_moved_at = NULL WHERE id = ?")
         .bind(&p.account)
         .execute(&st.db)
         .await?;

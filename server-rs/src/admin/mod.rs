@@ -404,11 +404,16 @@ async fn db_overview(db: &MySqlPool) -> Result<Value, sqlx::Error> {
     };
     let open_reports = n(scalar(db, "SELECT COUNT(*) AS v FROM spam_reports WHERE resolved_at IS NULL", &[]).await?);
     let aliases = sqlx::query("SELECT COUNT(*) AS total, COUNT(DISTINCT account_id) AS accounts FROM username_aliases").fetch_one(db).await?;
+    let phones = sqlx::query("SELECT COUNT(*) AS total, COUNT(CASE WHEN discoverable_by_phone THEN 1 END) AS findable FROM accounts WHERE phone IS NOT NULL")
+        .fetch_one(db)
+        .await?;
     let v = json!({
         "accounts": {
             "total": accounts_total, "new_24h": new_24h, "new_7d": new_7d, "banned": banned,
             // Aliases that exist, and the accounts that have at least one.
             "aliases": aliases.i64("total"), "with_aliases": aliases.i64("accounts"),
+            // Accounts with a verified phone number, and those of them that can be found by it.
+            "with_phone": phones.i64("total"), "with_phone_discoverable": phones.i64("findable"),
         },
         "devices": {"total": devices_total, "active_1h": active_1h, "active_24h": active_24h, "active_7d": active_7d},
         "messages": {
@@ -1031,11 +1036,16 @@ async fn search_accounts(State(st): State<AppState>, RawQuery(q): RawQuery) -> A
         filters.push("a.created_at >= ?");
         filter_binds.push(Bind::Int(created_since));
     }
+    let with_phone = int_param(&p, "with_phone", 0, 0, 1)? == 1;
+    if with_phone {
+        filters.push("a.phone IS NOT NULL");
+    }
     // What was applied, so that the panel can tell a server that knows the filters from an
     // older one, which ignores them and lists everything.
     let applied = json!({
         "active_hours": (active_hours > 0).then_some(active_hours),
         "created_since": (created_since >= 0).then_some(created_since),
+        "with_phone": with_phone.then_some(true),
     });
     let mut conds: Vec<&str> = Vec::new();
     let mut binds: Vec<Bind> = Vec::new();
@@ -1054,8 +1064,14 @@ async fn search_accounts(State(st): State<AppState>, RawQuery(q): RawQuery) -> A
             conds.push("a.id LIKE ?");
             binds.push(Bind::Text(format!("{prefix}%")));
         }
+        // A phone number is told by its "+", with or without spaces and the like.
+        let phone: String = query.chars().filter(|c| !matches!(c, ' ' | '(' | ')' | '.' | '-')).collect();
+        if crate::validate::valid_phone(&phone) {
+            conds.push("a.phone = ?");
+            binds.push(Bind::Text(phone));
+        }
         if conds.is_empty() {
-            return Err(bad_request("query must be an account number, a username or an account id prefix of at least 4 characters"));
+            return Err(bad_request("query must be an account number, a username, an account id prefix of at least 4 characters or a phone number with its +"));
         }
     }
     let mut clauses: Vec<String> = Vec::new();
@@ -1084,7 +1100,7 @@ async fn search_accounts(State(st): State<AppState>, RawQuery(q): RawQuery) -> A
 /// (platform_group_sql), comma-separated.
 const ACCOUNT_ROW_SQL: &str = concat!(
     "SELECT a.id, a.number, a.username, a.created_at, a.banned_at,
-        a.inactive_delete_days, a.last_active_at, a.public_stories,
+        a.inactive_delete_days, a.last_active_at, a.public_stories, a.phone, a.discoverable_by_phone,
         (SELECT COUNT(*) FROM devices d WHERE d.account_id = a.id) AS devices,
         (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.account_id = a.id) AS last_seen_at,
         (SELECT GROUP_CONCAT(DISTINCT ",
@@ -1105,6 +1121,9 @@ fn account_row_json(r: &sqlx::mysql::MySqlRow) -> Value {
         "platforms": platform_list(r.opt_string("platforms").as_deref()),
         // How many aliases (more names that lead to the account); the names are in the detail.
         "aliases": r.i64("aliases"),
+        // The verified number (null: none), and whether the account can be found by it.
+        "phone": r.opt_string("phone"),
+        "discoverable": r.boolean("discoverable_by_phone"),
         "last_seen_at": r.opt_i64("last_seen_at"),
         "last_active_at": r.i64("last_active_at").max(r.i64("created_at")),
         "inactive_delete_days": r.i64("inactive_delete_days"),
@@ -1174,7 +1193,7 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .v;
     let extras = operator::account_extras(&st, &id).await?;
-    let inactivity = sqlx::query("SELECT inactive_delete_days, last_active_at, created_at, banned_at, public_stories FROM accounts WHERE id = ?")
+    let inactivity = sqlx::query("SELECT inactive_delete_days, last_active_at, created_at, banned_at, public_stories, phone FROM accounts WHERE id = ?")
         .bind(&id)
         .fetch_optional(&st.db)
         .await?
@@ -1190,6 +1209,7 @@ async fn get_account(State(st): State<AppState>, Path(id): Path<String>) -> ApiR
             "ban_reason": r.ban_reason,
             "login_approval": r.login_approval,
             "totp_enabled": r.totp_enabled != 0,
+            "phone": inactivity.opt_string("phone"),
             "discoverable": r.discoverable_by_phone,
             "last_active_at": inactivity.i64("last_active_at").max(inactivity.i64("created_at")),
             "inactive_delete_days": inactivity.i64("inactive_delete_days"),
@@ -1695,6 +1715,7 @@ mod tests {
                 phone_confirm_number: "+15550000000".into(),
                 phone_confirm_verify_token: token.into(),
                 phone_confirm_app_secret: secret.into(),
+                phone_confirm_access_token: "acc-51d0".into(),
                 ..Default::default()
             };
             let rt = crate::settings::Runtime::new(crate::settings::Settings::from_config(&cfg));
@@ -1703,10 +1724,10 @@ mod tests {
             assert_eq!(v["phone_confirm_app_secret_configured"], !secret.is_empty());
             assert_eq!(v["phone_confirm_number"], json!({"value": "+15550000000", "source": "env"}));
             let text = v.to_string();
-            assert!(!text.contains("tok-3f9a") && !text.contains("sec-77c1"), "{text}");
+            assert!(!text.contains("tok-3f9a") && !text.contains("sec-77c1") && !text.contains("acc-51d0"), "{text}");
         }
         // They are not settings: they cannot be written.
-        for name in ["phone_confirm_verify_token_configured", "phone_confirm_app_secret_configured", "phone_confirm_verify_token", "phone_confirm_app_secret"] {
+        for name in ["phone_confirm_verify_token_configured", "phone_confirm_app_secret_configured", "phone_confirm_verify_token", "phone_confirm_app_secret", "phone_confirm_access_token", "phone_confirm_number_id"] {
             assert!(crate::settings::validate_changes(&json!({ name: "x" })).is_err(), "{name}");
         }
     }

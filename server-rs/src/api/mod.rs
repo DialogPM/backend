@@ -279,6 +279,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/invites/join", post(invites::join))
         // Voice calls.
         .route("/v1/calls/ice", get(calls::ice_servers))
+        .route("/v1/calls/session", post(calls::session))
         .route("/v1/calls/feedback", post(calls::feedback))
         .route("/v1/transfers/report", post(transfers::report))
         .route("/v1/calls/sfu", post(calls::sfu_token))
@@ -516,6 +517,12 @@ async fn info(State(st): State<AppState>) -> Response {
         // the default), is ignored in favour of the direct path ("direct"), or every call is
         // relayed ("relay"). Apps treat a missing key or an unknown value as "user".
         "calls_relay_policy": s.calls_relay_policy.as_str(),
+        // Admin settings: how the apps set calls up, and what phones of some models leave out.
+        // Always present, with every key; apps treat a missing one as its default.
+        "call_rules": s.call_rules_json(),
+        // The newest layout of the call statistics POST /v1/calls/feedback takes. Apps treat a
+        // missing key as 2.
+        "call_stats_version": calls::STATS_VERSION,
         // Admin settings: the defaults of the apps' per-device settings, which an app follows
         // until its user chooses for themself. Always present.
         "defaults": s.app_defaults_json(),

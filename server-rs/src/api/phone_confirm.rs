@@ -2,11 +2,13 @@
 //! shows a one-time code, the user sends it from their own number in another messenger to the
 //! operator's number, and the provider of that messenger reports the message with the number it
 //! came from (confirm_channel.rs). What it leads to is what a code by SMS leads to
-//! (`accounts::set_verified_phone`).
+//! (`accounts::set_verified_phone`). The number is then told so in the same chat, if the server has
+//! the provider's access token, and told again if it sends a code later.
 //!
 //! The server keeps a keyed hash of the code only. Neither codes nor phone numbers are logged.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, RawQuery, State};
@@ -15,16 +17,18 @@ use axum::response::IntoResponse;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
-use sha2::Sha256;
-use tracing::info;
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
 
 use super::accounts::{announce_moved, set_verified_phone};
 use super::{no_content, reply};
 use crate::auth::Principal;
-use crate::confirm_channel::{channel, Inbound, InboundChannel};
+use crate::confirm_channel::{channel, Inbound, InboundChannel, Reply};
+use crate::confirm_texts;
 use crate::db::RowExt;
 use crate::error::{bad_request, forbidden, not_found, ApiError, ApiResult};
 use crate::ids;
+use crate::ratelimit::Rule;
 use crate::settings::format_phone;
 use crate::state::AppState;
 use crate::validate::{parse_json, read_body, valid_phone, MAX_JSON_BODY};
@@ -37,6 +41,9 @@ const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_WEBHOOK_BODY: usize = 3 << 20;
 /// Words of one message that are looked up as codes at most.
 const MAX_CANDIDATES: usize = 8;
+/// How often a number is told that it is already confirmed. Not in `ratelimit::Rules`, which can be
+/// switched off: this one is about not repeating ourselves.
+const ALREADY_CONFIRMED: Rule = Rule::new(1, Duration::from_secs(3600));
 
 fn new_code() -> String {
     // 256 is a multiple of 32: every character is equally likely.
@@ -73,6 +80,8 @@ fn enabled(st: &AppState) -> bool {
 struct StartRequest {
     #[serde(default)]
     phone: String,
+    /// The language of the app, for the reply. Older apps do not say it.
+    lang: Option<String>,
 }
 
 /// Starts a confirmation, in place of the account's previous one.
@@ -102,10 +111,11 @@ pub async fn start(
     // Deleted and inserted, never updated on a duplicate key: that could be another account's
     // row, with the same code.
     sqlx::query("DELETE FROM phone_confirmations WHERE account_id = ?").bind(&p.account).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO phone_confirmations (account_id, phone, code_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO phone_confirmations (account_id, phone, code_hash, lang, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(&p.account)
         .bind(&req.phone)
         .bind(code_hash(&st, &code))
+        .bind(req.lang.as_deref().and_then(confirm_texts::known))
         .bind(now)
         .bind(expires_at)
         .execute(&mut *tx)
@@ -165,13 +175,17 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Body)
     let refused = || forbidden("invalid signature");
     let channel = channel(&st.cfg, st.settings.get().phone_confirm_number);
     if !channel.has_signature(&headers) {
+        warn!("a confirmation webhook call came without a signature");
         return Err(refused());
     }
     let body = read_body(body, MAX_WEBHOOK_BODY).await?;
     if !channel.verify(&headers, &body) {
+        warn!(bytes = body.len(), "a confirmation webhook call has a wrong signature");
         return Err(refused());
     }
     let messages = channel.messages(&body);
+    // Neither numbers nor texts are logged: only that a call came and how much of it counted.
+    info!(bytes = body.len(), changes = ?channel.changes(&body), messages = messages.len(), "confirmation webhook call");
     for m in messages {
         take(&st, m).await?;
     }
@@ -183,6 +197,7 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Body)
 async fn take(st: &AppState, m: Inbound) -> Result<(), ApiError> {
     let codes = candidates(&m.text);
     if codes.is_empty() {
+        info!("a confirmation message has no code in it");
         return Ok(());
     }
     // Senders without a number share one budget: their messages confirm nothing anyway.
@@ -193,13 +208,20 @@ async fn take(st: &AppState, m: Inbound) -> Result<(), ApiError> {
     let marks = crate::db::placeholders(codes.len());
     let mut tx = st.db.begin().await?;
     // nosemgrep: dialog-sql-built-with-format -- only placeholders are joined in
-    let sql = format!("SELECT account_id, phone FROM phone_confirmations WHERE code_hash IN ({marks}) AND expires_at > ? LIMIT 1 FOR UPDATE");
+    let sql = format!("SELECT account_id, phone, lang FROM phone_confirmations WHERE code_hash IN ({marks}) AND expires_at > ? LIMIT 1 FOR UPDATE");
     let mut q = sqlx::query(&sql);
     for c in &codes {
         q = q.bind(code_hash(st, c));
     }
-    let Some(row) = q.bind(crate::now_millis()).fetch_optional(&mut *tx).await? else { return Ok(()) };
-    let (account, phone) = (row.string("account_id"), row.string("phone"));
+    let Some(row) = q.bind(crate::now_millis()).fetch_optional(&mut *tx).await? else {
+        tx.rollback().await?;
+        info!("a confirmation message has no code that is waiting");
+        return match &m.sender {
+            Some(sender) => already_confirmed(st, sender, m.our_id.as_deref()).await,
+            None => Ok(()),
+        };
+    };
+    let (account, phone, lang) = (row.string("account_id"), row.string("phone"), row.opt_string("lang"));
     let problem = match m.sender {
         Some(s) if s == phone => None,
         Some(_) => Some("other_number"),
@@ -212,6 +234,9 @@ async fn take(st: &AppState, m: Inbound) -> Result<(), ApiError> {
         return Ok(());
     }
     let displaced = set_verified_phone(&mut tx, &account, &phone).await?;
+    // The number was given so that friends who have it can find the account: confirming it this
+    // way turns that on. The owner turns it off again with PUT /v1/account/discoverable.
+    sqlx::query("UPDATE accounts SET discoverable_by_phone = TRUE, phone_lang = ? WHERE id = ?").bind(&lang).bind(&account).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM phone_confirmations WHERE account_id = ?").bind(&account).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM phone_codes WHERE account_id = ?").bind(&account).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -220,7 +245,33 @@ async fn take(st: &AppState, m: Inbound) -> Result<(), ApiError> {
         announce_moved(st, &displaced);
     }
     info!(account, "phone number confirmed by message");
+    answer(st, m.our_id.as_deref(), &phone, &confirm_texts::confirmed(lang.as_deref(), &st.cfg.server_name));
     Ok(())
+}
+
+/// A code that is not waiting came from `sender`, often one sent a second time: if the number is the
+/// verified one of an account, it is told so. Anyone else gets no answer.
+async fn already_confirmed(st: &AppState, sender: &str, our_id: Option<&str>) -> Result<(), ApiError> {
+    // phone_hash is only set for verified phones.
+    let row = sqlx::query("SELECT phone_lang FROM accounts WHERE phone_hash = ?").bind(Sha256::digest(sender.as_bytes()).to_vec()).fetch_optional(&st.db).await?;
+    let Some(row) = row else { return Ok(()) };
+    info!("a confirmation message came from a number that is already confirmed");
+    if st.rate_limit(&format!("phone-confirm:already:{sender}"), ALREADY_CONFIRMED).is_ok() {
+        answer(st, our_id, sender, &confirm_texts::already_confirmed(row.opt_string("phone_lang").as_deref(), &st.cfg.server_name));
+    }
+    Ok(())
+}
+
+/// Writes to a confirmed number, and only to one. Apart from the request, which the provider waits
+/// for; what becomes of the reply changes nothing.
+fn answer(st: &AppState, our_id: Option<&str>, phone: &str, text: &str) {
+    if let Some(reply) = Reply::new(&st.cfg, our_id, phone, text) {
+        tokio::spawn(async move {
+            if let Err(problem) = reply.send().await {
+                warn!(problem, "the reply to a confirmed number was not sent");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -323,7 +374,11 @@ pub(crate) mod tests {
         }
 
         async fn begin(&self, token: &str, phone: &str) -> String {
-            let (status, v) = self.app(token, "POST", json!({"phone": phone})).await;
+            self.begin_in(token, phone, Value::Null).await
+        }
+
+        async fn begin_in(&self, token: &str, phone: &str, lang: Value) -> String {
+            let (status, v) = self.app(token, "POST", json!({"phone": phone, "lang": lang})).await;
             assert_eq!((status, v["our_number"].as_str()), (200, Some(OURS)), "{v}");
             v["code"].as_str().unwrap().to_string()
         }
@@ -338,7 +393,7 @@ pub(crate) mod tests {
             if let Some(f) = from {
                 m["from"] = f.into();
             }
-            let body = json!({"entry": [{"changes": [{"field": "messages", "value": {"metadata": {"display_phone_number": to}, "messages": [m]}}]}]}).to_string();
+            let body = json!({"entry": [{"changes": [{"field": "messages", "value": {"metadata": {"display_phone_number": to, "phone_number_id": "7"}, "messages": [m]}}]}]}).to_string();
             let sig = crate::confirm_channel::sign(SECRET, body.as_bytes());
             assert_eq!(self.call("POST", "/v1/phone-confirm/webhook", &[("x-hub-signature-256", sig)], body).await.0, 200);
         }
@@ -413,6 +468,119 @@ pub(crate) mod tests {
         assert_eq!(s.app(&ana_token, "DELETE", Value::Null).await.0, 204);
         s.message(Some("40733000000"), &second).await;
         assert_eq!(status(ana_token.clone()).await["verified_phone"], Value::Null);
+        s.end().await;
+    }
+
+    /// What reaches the provider: the path, the authorization and the body.
+    type Got = tokio::sync::mpsc::UnboundedReceiver<(String, String, Value)>;
+
+    /// A server that sends its replies to a provider of ours, without an access token yet.
+    async fn with_provider() -> (Server, Got) {
+        let (tx, got) = tokio::sync::mpsc::unbounded_channel();
+        let provider = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap, axum::Json(v): axum::Json<Value>| {
+            tx.send((uri.path().into(), headers["authorization"].to_str().unwrap().into(), v)).unwrap();
+            // What the provider answers does not matter.
+            async { StatusCode::INTERNAL_SERVER_ERROR }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, provider).await });
+
+        let mut s = Server::start(true).await;
+        std::sync::Arc::get_mut(&mut s.st.0).unwrap().cfg.phone_confirm_api_url = url;
+        (s, got)
+    }
+
+    /// The next reply, which must be `text` to `phone` (digits).
+    async fn told(got: &mut Got, phone: &str, text: &str) {
+        let (path, auth, body) = tokio::time::timeout(Duration::from_secs(10), got.recv()).await.unwrap().unwrap();
+        assert_eq!((path.as_str(), auth.as_str()), ("/v1/7/messages", "Bearer tok-3f9a"));
+        assert_eq!(body, json!({"messaging_product": "whatsapp", "to": phone, "type": "text", "text": {"body": text}}));
+    }
+
+    async fn nothing_more(got: &mut Got) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(got.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs MySQL"]
+    async fn a_confirmed_number_is_told_so_and_nobody_else() {
+        let (mut s, mut got) = with_provider().await;
+        let (_, token) = s.account().await;
+        // No access token: confirmed as before, nothing is sent.
+        let code = s.begin_in(&token, "+40722123456", json!("ro")).await;
+        s.message(Some("40722123456"), &code).await;
+        assert_eq!(s.app(&token, "GET", Value::Null).await.1["verified_phone"], "+40722123456");
+
+        std::sync::Arc::get_mut(&mut s.st.0).unwrap().cfg.phone_confirm_access_token = "tok-3f9a".into();
+        // Told once that it is already confirmed; the codes below that are not waiting are in the same hour.
+        s.message(Some("40722123456"), &code).await;
+        told(&mut got, "40722123456", "Numărul tău de telefon este deja confirmat în Dialog.").await;
+        for (lang, text) in [
+            (json!("ro"), "Numărul tău de telefon este acum confirmat în Dialog."),
+            (json!("Your account is blocked"), "Your phone number is now confirmed in Dialog."),
+            (Value::Null, "Your phone number is now confirmed in Dialog."),
+        ] {
+            let code = s.begin_in(&token, "+40722123456", lang).await;
+            // None of these confirms anything.
+            s.message(Some("40722123456"), "Hello!").await;
+            s.message(Some("40722123456"), &new_code()).await;
+            s.message(Some("40722999999"), &code).await;
+            s.message(None, &code).await;
+            s.message(Some("40722123456"), &code).await;
+            // Used up.
+            s.message(Some("40722123456"), &code).await;
+            told(&mut got, "40722123456", text).await;
+        }
+        nothing_more(&mut got).await;
+        s.end().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs MySQL"]
+    async fn a_code_sent_again_from_a_confirmed_number_is_answered_once() {
+        let (mut s, mut got) = with_provider().await;
+        std::sync::Arc::get_mut(&mut s.st.0).unwrap().cfg.phone_confirm_access_token = "tok-3f9a".into();
+        let ((ana, ana_token), (_, bob_token)) = (s.account().await, s.account().await);
+        // Not a verified phone of anyone, claimed or not; nobody's number at all.
+        let old = s.begin(&ana_token, "+40722123456").await;
+        let code = s.begin_in(&ana_token, "+40722123456", json!("de")).await;
+        s.message(Some("40722123456"), &old).await;
+        s.message(Some("40722999999"), &old).await;
+        s.message(None, &old).await;
+        nothing_more(&mut got).await;
+
+        s.message(Some("40722123456"), &code).await;
+        told(&mut got, "40722123456", "Deine Telefonnummer ist jetzt in Dialog bestätigt.").await;
+        // No code; a hidden number; another one.
+        s.message(Some("40722123456"), "Hello!").await;
+        s.message(None, &code).await;
+        s.message(Some("40722999999"), &code).await;
+        // A live code of another confirmation is a problem of that one.
+        let bobs = s.begin(&bob_token, "+40733000000").await;
+        s.message(Some("40722123456"), &bobs).await;
+        nothing_more(&mut got).await;
+        // The code again, in the language of the confirmation, once an hour.
+        s.message(Some("40722123456"), &code).await;
+        told(&mut got, "40722123456", "Deine Telefonnummer ist bereits in Dialog bestätigt.").await;
+        s.message(Some("40722123456"), &code).await;
+        s.message(Some("40722123456"), &new_code()).await;
+        nothing_more(&mut got).await;
+
+        // Each number has its own hour; no language, English.
+        s.message(Some("40733000000"), &bobs).await;
+        told(&mut got, "40733000000", "Your phone number is now confirmed in Dialog.").await;
+        s.message(Some("40733000000"), &bobs).await;
+        told(&mut got, "40733000000", "Your phone number is already confirmed in Dialog.").await;
+
+        // A removed number is nobody's again, and its language is gone.
+        std::sync::Arc::get_mut(&mut s.st.0).unwrap().limiter = Default::default();
+        assert_eq!(s.call("DELETE", "/v1/account/phone", &[("authorization", format!("Bearer {ana_token}"))], String::new()).await.0, 204);
+        let row = sqlx::query("SELECT phone_lang FROM accounts WHERE id = ?").bind(&ana).fetch_one(&s.st.db).await.unwrap();
+        assert_eq!(row.opt_string("phone_lang"), None);
+        s.message(Some("40722123456"), &code).await;
+        nothing_more(&mut got).await;
         s.end().await;
     }
 

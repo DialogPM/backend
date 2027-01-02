@@ -1,10 +1,14 @@
 //! The messages other people send to the operator's number in another messenger, as its business
 //! API reports them: a webhook the provider calls. Used to confirm phone numbers
-//! (api/phone_confirm.rs), which knows nothing of the provider beyond [`InboundChannel`].
+//! (api/phone_confirm.rs), which knows nothing of the provider beyond [`InboundChannel`] and
+//! [`Reply`], the one message the server sends there.
+
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
@@ -18,6 +22,8 @@ pub struct Inbound {
     /// provider does not say it: such a message confirms nothing.
     pub sender: Option<String>,
     pub text: String,
+    /// The provider's id of our number, which a reply is sent from.
+    pub our_id: Option<String>,
 }
 
 /// A provider's webhook.
@@ -31,6 +37,8 @@ pub trait InboundChannel {
     fn verify(&self, headers: &HeaderMap, body: &[u8]) -> bool;
     /// The text messages in a verified body that were sent to our number. What it does not
     /// understand is left out.
+    /// For the log: the field of each change in a call, and whether it is for our number.
+    fn changes(&self, body: &[u8]) -> Vec<(String, bool)>;
     fn messages(&self, body: &[u8]) -> Vec<Inbound>;
 }
 
@@ -94,6 +102,13 @@ impl InboundChannel for CloudWebhook<'_> {
         mac.verify_slice(&given).is_ok()
     }
 
+    fn changes(&self, body: &[u8]) -> Vec<(String, bool)> {
+        let list = |v: &Value, key: &str| v[key].as_array().cloned().unwrap_or_default();
+        let root: Value = serde_json::from_slice(body).unwrap_or_default();
+        let changes: Vec<Value> = list(&root, "entry").iter().flat_map(|e| list(e, "changes")).take(8).collect();
+        changes.iter().map(|c| (c["field"].as_str().unwrap_or_default().chars().take(40).collect(), self.is_ours(&c["value"]))).collect()
+    }
+
     fn messages(&self, body: &[u8]) -> Vec<Inbound> {
         let list = |v: &Value, key: &str| v[key].as_array().cloned().unwrap_or_default();
         let root: Value = serde_json::from_slice(body).unwrap_or_default();
@@ -103,6 +118,8 @@ impl InboundChannel for CloudWebhook<'_> {
             if change["field"].as_str() != Some("messages") || !self.is_ours(&change["value"]) {
                 continue;
             }
+            // It becomes part of an address (Reply::new).
+            let our_id = change["value"]["metadata"]["phone_number_id"].as_str().filter(|id| is_id(id));
             for m in list(&change["value"], "messages") {
                 let Some(text) = m["text"]["body"].as_str() else { continue };
                 if out.len() == MAX_MESSAGES {
@@ -111,10 +128,57 @@ impl InboundChannel for CloudWebhook<'_> {
                 // The number, without "+". It is left out for people who hide it behind a
                 // username; the ids sent in its place are not numbers.
                 let sender = m["from"].as_str().map(|f| format!("+{}", f.trim_start_matches('+'))).filter(|f| valid_phone(f));
-                out.push(Inbound { sender, text: text.chars().take(MAX_TEXT).collect() });
+                out.push(Inbound { sender, text: text.chars().take(MAX_TEXT).collect(), our_id: our_id.map(Into::into) });
             }
         }
         out
+    }
+}
+
+/// The provider's ids are digits.
+fn is_id(s: &str) -> bool {
+    (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// How long the provider may take to accept a reply.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A text sent from our number to somebody who has just written to it.
+pub struct Reply {
+    url: String,
+    token: String,
+    body: Value,
+}
+
+impl Reply {
+    /// `our_id`: as the message being answered had it; the configuration's goes first. None when
+    /// the server has no access token, or does not know the id of its number: nothing is sent.
+    pub fn new(cfg: &Config, our_id: Option<&str>, to: &str, text: &str) -> Option<Reply> {
+        let id = Some(cfg.phone_confirm_number_id.as_str()).filter(|id| !id.is_empty()).or(our_id)?;
+        if cfg.phone_confirm_access_token.is_empty() {
+            return None;
+        }
+        Some(Reply {
+            url: format!("{}/{id}/messages", cfg.phone_confirm_api_url),
+            token: cfg.phone_confirm_access_token.clone(),
+            body: json!({"messaging_product": "whatsapp", "to": to.trim_start_matches('+'), "type": "text", "text": {"body": text}}),
+        })
+    }
+
+    /// One attempt. The error can be logged: it has no number, text or token.
+    pub async fn send(self) -> Result<(), String> {
+        static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+            let b = reqwest::Client::builder().timeout(REPLY_TIMEOUT).redirect(reqwest::redirect::Policy::none());
+            b.build().expect("http client")
+        });
+        let resp = CLIENT.post(self.url).bearer_auth(self.token).json(&self.body).send().await;
+        match resp {
+            Ok(r) if r.status().is_success() => Ok(()),
+            // Not the provider's own words, which may repeat the number.
+            Ok(r) => Err(format!("status {}", r.status().as_u16())),
+            Err(e) if e.is_timeout() => Err("timeout".into()),
+            Err(_) => Err("no connection".into()),
+        }
     }
 }
 
@@ -177,7 +241,7 @@ mod tests {
         };
         let text = |from: Value| json!([{"from": from, "from_user_id": "RO.123", "id": "m", "type": "text", "text": {"body": "code ABCD2345"}}]);
         let got = |v: String| HOOK.messages(v.as_bytes());
-        let inbound = |sender: Option<&str>| vec![Inbound { sender: sender.map(Into::into), text: "code ABCD2345".into() }];
+        let inbound = |sender: Option<&str>| vec![Inbound { sender: sender.map(Into::into), text: "code ABCD2345".into(), our_id: None }];
         assert_eq!(got(call("messages", text(json!("40722123456")))), inbound(Some("+40722123456")));
         // Someone who hides the number: no "from", or something that is not one.
         assert_eq!(got(call("messages", text(Value::Null))), inbound(None));
@@ -189,7 +253,8 @@ mod tests {
             v["entry"][0]["changes"][0]["value"]["metadata"] = metadata;
             got(v.to_string())
         };
-        assert_eq!(to(json!({"display_phone_number": "+1 555-000-0000", "phone_number_id": "7"})), inbound(Some("+40722123456")));
+        assert_eq!(to(json!({"display_phone_number": "+1 555-000-0000", "phone_number_id": "7"}))[0].our_id.as_deref(), Some("7"));
+        assert_eq!(to(json!({"display_phone_number": "15550000000", "phone_number_id": "7/../8"})), inbound(Some("+40722123456")), "not an id");
         for other in [Value::Null, json!({}), json!({"phone_number_id": "7"}), json!({"display_phone_number": "15550000001"}), json!({"display_phone_number": ""})] {
             assert!(to(other.clone()).is_empty(), "{other}");
         }
@@ -198,5 +263,34 @@ mod tests {
         assert!(got(call("messages", json!([{"from": "40722123456", "type": "image", "image": {"caption": "ABCD2345"}}]))).is_empty());
         assert!(got(json!({"entry": [{"changes": [{"field": "messages", "value": {"statuses": []}}]}]}).to_string()).is_empty());
         assert!(got("not json".into()).is_empty() && got("[]".into()).is_empty());
+    }
+
+    #[test]
+    fn a_reply_as_the_provider_takes_it() {
+        let on = Config { phone_confirm_access_token: "tok-3f9a".into(), ..Default::default() };
+        let r = Reply::new(&on, Some("7"), "+40722123456", "Confirmed.").unwrap();
+        assert_eq!((r.url.as_str(), r.token.as_str()), ("https://graph.facebook.com/v27.0/7/messages", "tok-3f9a"));
+        assert_eq!(r.body, json!({"messaging_product": "whatsapp", "to": "40722123456", "type": "text", "text": {"body": "Confirmed."}}));
+        assert!(Reply::new(&on, None, "+40722123456", "x").is_none(), "from which number?");
+        let id = Config { phone_confirm_number_id: "8".into(), ..on.clone() };
+        for given in [None, Some("7")] {
+            assert!(Reply::new(&id, given, "+40722123456", "x").unwrap().url.ends_with("/8/messages"));
+        }
+        let off = Config { phone_confirm_access_token: String::new(), ..id };
+        assert!(Reply::new(&off, Some("7"), "+40722123456", "x").is_none(), "no token, no reply");
+    }
+
+    #[tokio::test]
+    async fn a_failed_reply_says_the_status_only() {
+        let app = axum::Router::new().fallback(|| async { (axum::http::StatusCode::BAD_REQUEST, "+40722123456 is not allowed") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let cfg = Config { phone_confirm_access_token: "t".into(), phone_confirm_api_url: format!("http://{addr}"), ..Default::default() };
+        let send = || Reply::new(&cfg, Some("7"), "+40722123456", "x").unwrap().send();
+        assert_eq!(send().await.unwrap_err(), "status 400");
+        server.abort();
+        let _ = server.await;
+        assert_eq!(send().await.unwrap_err(), "no connection");
     }
 }

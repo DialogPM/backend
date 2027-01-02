@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -115,11 +115,33 @@ pub fn turn_url_variants(urls: &[String], tls_port: i64) -> Vec<String> {
     out
 }
 
-/// GET /v1/calls/ice
-pub async fn ice_servers(State(st): State<AppState>, p: Principal) -> ApiResult {
-    // An app asks when it starts or accepts a call: the daily totals of call sessions and of
-    // distinct accounts in calls (admin statistics). Which account is not kept.
+/// `count=0`: the list is asked for ahead of a call that may never happen.
+fn counts_a_session(query: Option<&str>) -> bool {
+    !query.is_some_and(|q| q.split('&').any(|p| p == "count=0"))
+}
+
+/// Calls an account may count in an hour (POST /v1/calls/session).
+const SESSION_RULE: Rule = Rule::new(240, Duration::from_secs(3600));
+
+/// POST /v1/calls/session: this device starts or accepts a call, or joins a group call, with a
+/// list of servers it already had. For the daily totals only (metrics::call_session): nothing
+/// about the call is sent, and which account it was is not kept.
+pub async fn session(State(st): State<AppState>, p: Principal) -> ApiResult {
+    st.rate_limit(&format!("callsession:{}", p.account), SESSION_RULE)?;
     crate::metrics::call_session(&p.account);
+    Ok(no_content())
+}
+
+/// GET /v1/calls/ice[?count=0]
+pub async fn ice_servers(State(st): State<AppState>, p: Principal, RawQuery(query): RawQuery) -> ApiResult {
+    // Without `count=0` an app asks because it starts or accepts a call: the daily totals of
+    // call sessions and of distinct accounts in calls (admin statistics). Which account is not
+    // kept. `counted` in the answer tells an app that this server knows the difference; with
+    // one that does not say it, every request counts.
+    let counted = counts_a_session(query.as_deref());
+    if counted {
+        crate::metrics::call_session(&p.account);
+    }
     let mut servers = Vec::new();
     if !st.cfg.stun_urls.is_empty() {
         servers.push(IceServer {
@@ -145,7 +167,7 @@ pub async fn ice_servers(State(st): State<AppState>, p: Principal) -> ApiResult 
     }
     Ok(reply(
         StatusCode::OK,
-        json!({"ice_servers": servers, "ttl": ttl}),
+        json!({"ice_servers": servers, "ttl": ttl, "counted": counted}),
     ))
 }
 
@@ -277,7 +299,8 @@ struct Feedback {
 #[derive(Deserialize, Serialize, Default, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct CallStats {
-    /// Version of this layout (1, or 2 with the fields of the connection below).
+    /// Version of this layout (1, 2 with the fields of the connection below, or 3 with the
+    /// steps of the setup and what the picture was made with).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<u8>,
     /// Connected time, seconds.
@@ -363,7 +386,59 @@ pub struct CallStats {
     pub device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    // --- v 3: the steps of the setup, and what limited the picture and the sound ---
+    /// How long the call waited for the list of STUN / TURN servers, and for the microphone and
+    /// camera, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_fetch_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ms: Option<f64>,
+    /// From the start of the call on this side, ms: to the first local candidate, to the answer
+    /// (received by the caller, sent by the callee), to the network path being up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_cand_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_up_ms: Option<f64>,
+    /// Share of the readings (percent) in which the video sent was held back by the processor,
+    /// and by the bandwidth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_cpu: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_net: Option<f64>,
+    /// Names of the video encoder and decoder in use, see `valid_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<String>,
+    /// The video sent and received at the end: frames per second, width and height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_h: Option<f64>,
+    /// Received sound that was made up to fill gaps (percent of all of it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concealed: Option<f64>,
+    /// Sent audio packets lost (percent), median and 90th percentile, as the other side
+    /// reported (`loss_*` are the received ones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_out_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_out_p90: Option<f64>,
 }
+
+/// The newest layout of the statistics this server takes, told to the apps in GET /v1/info
+/// (`call_stats_version`): they send the fields of a layout only to a server that knows it.
+pub const STATS_VERSION: u8 = 3;
 
 /// Codecs the statistics may name (lower case, without "audio/" or "video/").
 pub const STATS_CODECS: [&str; 10] = ["opus", "red", "pcmu", "pcma", "g722", "vp8", "vp9", "h264", "h265", "av1"];
@@ -394,7 +469,7 @@ impl CallStats {
     /// codecs and the end as their static names.
     pub fn check(&self) -> Result<StatsNames, &'static str> {
         let range = |v: Option<f64>, max: f64| v.is_none_or(|x| x.is_finite() && (0.0..=max).contains(&x));
-        if !(self.v.is_none_or(|v| v == 1 || v == 2)
+        if !(self.v.is_none_or(|v| (1..=STATS_VERSION).contains(&v))
             && range(self.duration_s, 2.0 * 86_400.0)
             && range(self.rtt_p50, 60_000.0)
             && range(self.rtt_p90, 60_000.0)
@@ -422,10 +497,11 @@ impl CallStats {
             Some(e) => Some(STATS_ENDS.iter().copied().find(|k| k == e).ok_or("unknown end")?),
         };
         self.check_v2()?;
+        self.check_v3()?;
         Ok((codec(&self.audio_codec)?, codec(&self.video_codec)?, end))
     }
 
-    /// The fields of layout 2: only with `v` 2, each in its range or list.
+    /// The fields of layout 2: only from `v` 2 on, each in its range or list.
     fn check_v2(&self) -> Result<(), &'static str> {
         let any = self.role.is_some()
             || self.setup_ms.is_some()
@@ -443,7 +519,7 @@ impl CallStats {
         if !any {
             return Ok(());
         }
-        if self.v != Some(2) {
+        if self.v.is_none_or(|v| v < 2) {
             return Err("these call statistics need v 2");
         }
         let range = |v: Option<f64>, max: f64| v.is_none_or(|x| x.is_finite() && (0.0..=max).contains(&x));
@@ -468,6 +544,41 @@ impl CallStats {
         }
         if !self.device.as_deref().is_none_or(|d| valid_label(d, 64)) || !self.os.as_deref().is_none_or(|o| valid_label(o, 32)) {
             return Err("device and os: letters, digits, space and -_.,()/+ only");
+        }
+        Ok(())
+    }
+
+    /// The fields of layout 3: only with `v` 3, each in its range or a plain name.
+    fn check_v3(&self) -> Result<(), &'static str> {
+        const MS: f64 = 600_000.0;
+        const SIDE: f64 = 16_384.0;
+        let numbers = [
+            (self.ice_fetch_ms, MS),
+            (self.media_ms, MS),
+            (self.first_cand_ms, MS),
+            (self.answer_ms, MS),
+            (self.ice_up_ms, MS),
+            (self.limited_cpu, 100.0),
+            (self.limited_net, 100.0),
+            (self.sent_fps, 1000.0),
+            (self.sent_w, SIDE),
+            (self.sent_h, SIDE),
+            (self.recv_fps, 1000.0),
+            (self.recv_w, SIDE),
+            (self.recv_h, SIDE),
+            (self.concealed, 100.0),
+            (self.loss_out_p50, 100.0),
+            (self.loss_out_p90, 100.0),
+        ];
+        let names = [&self.encoder, &self.decoder];
+        if self.v != Some(3) && (numbers.iter().any(|(v, _)| v.is_some()) || names.iter().any(|n| n.is_some())) {
+            return Err("these call statistics need v 3");
+        }
+        if !numbers.iter().all(|(v, max)| v.is_none_or(|x| x.is_finite() && (0.0..=*max).contains(&x))) {
+            return Err("call statistics out of range");
+        }
+        if !names.iter().all(|n| n.as_deref().is_none_or(|n| valid_label(n, 64))) {
+            return Err("encoder and decoder: letters, digits, space and -_.,()/+ only");
         }
         Ok(())
     }
@@ -833,7 +944,7 @@ mod tests {
         // The fields of layout 2 need v 2.
         assert!(v2(|s| s.v = Some(1)).is_err());
         assert!(v2(|s| s.v = None).is_err());
-        assert!(v2(|s| s.v = Some(3)).is_err());
+        assert!(v2(|s| s.v = Some(4)).is_err());
         // Out of range.
         assert!(v2(|s| s.setup_ms = Some(600_001.0)).is_err());
         assert!(v2(|s| s.ice_ms = Some(-1.0)).is_err());
@@ -871,6 +982,55 @@ mod tests {
         // Unknown fields are still refused, with v 2 too.
         assert!(serde_json::from_str::<CallStats>(r#"{"v":2,"ip":"192.0.2.1"}"#).is_err());
         assert!(serde_json::from_str::<CallStats>(r#"{"v":2,"peer":"x"}"#).is_err());
+    }
+
+    const V3: &str = r#"{"v":3,"duration_s":40,"role":"callee","setup_ms":2400,"device":"SM-A205F","os":"Android 11",
+        "ice_fetch_ms":0,"media_ms":420,"first_cand_ms":15,"answer_ms":600,"ice_up_ms":900,"limited_cpu":62.5,"limited_net":0,
+        "encoder":"OMX.Exynos.AVC.Encoder","decoder":"libvpx","sent_fps":15,"sent_w":640,"sent_h":360,"recv_fps":24,"recv_w":854,
+        "recv_h":480,"concealed":1.4,"loss_out_p50":0,"loss_out_p90":2.5}"#;
+
+    /// What the apps before layout 3 send is taken as before; the new fields need v 3.
+    #[test]
+    fn call_stats_v3_are_checked() {
+        let ok: CallStats = serde_json::from_str(V3).unwrap();
+        assert_eq!(ok.check(), Ok((None, None, None)));
+        assert!(serde_json::from_str::<CallStats>(V2).unwrap().check().is_ok());
+        let v3 = |f: fn(&mut CallStats)| {
+            let mut s: CallStats = serde_json::from_str(V3).unwrap();
+            f(&mut s);
+            s.check()
+        };
+        for old in [None, Some(1), Some(2)] {
+            let mut s: CallStats = serde_json::from_str(V3).unwrap();
+            s.v = old;
+            assert!(s.check().is_err(), "v {old:?}");
+            assert!(CallStats { v: old, encoder: Some("libvpx".into()), ..Default::default() }.check().is_err());
+            assert!(CallStats { v: old, media_ms: Some(1.0), ..Default::default() }.check().is_err());
+        }
+        assert!(CallStats { v: Some(3), ..Default::default() }.check().is_ok(), "every field is optional");
+        assert!(v3(|s| s.media_ms = Some(600_001.0)).is_err());
+        assert!(v3(|s| s.limited_cpu = Some(100.5)).is_err());
+        assert!(v3(|s| s.sent_w = Some(-1.0)).is_err());
+        assert!(v3(|s| s.concealed = Some(f64::NAN)).is_err());
+        assert!(v3(|s| s.encoder = Some("<b>".into())).is_err());
+        assert!(v3(|s| s.decoder = Some("a".repeat(65))).is_err());
+        assert!(serde_json::from_str::<CallStats>(r#"{"v":3,"ip":"192.0.2.1"}"#).is_err());
+    }
+
+    #[test]
+    fn a_report_keeps_the_fields_of_layout_3() {
+        let st: CallStats = serde_json::from_str(V3).unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&report(1, Some(&st), 1_766_312_345_678).unwrap().stats).unwrap();
+        assert_eq!((&stats["v"], &stats["encoder"], &stats["answer_ms"]), (&3.into(), &"OMX.Exynos.AVC.Encoder".into(), &600.0.into()));
+    }
+
+    #[test]
+    fn a_list_asked_ahead_of_a_call_is_not_a_session() {
+        assert!(counts_a_session(None));
+        assert!(counts_a_session(Some("")));
+        assert!(counts_a_session(Some("count=1")));
+        assert!(!counts_a_session(Some("count=0")));
+        assert!(!counts_a_session(Some("a=b&count=0")));
     }
 
     fn report(stars: u8, stats: Option<&CallStats>, now: i64) -> Option<CallReport> {

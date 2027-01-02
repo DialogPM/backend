@@ -75,6 +75,14 @@ pub struct Config {
     pub phone_confirm_verify_token: String,
     /// Signs the provider's webhook calls.
     pub phone_confirm_app_secret: String,
+    /// Lets the server answer in the provider's chat, once a number is confirmed. Empty: it does
+    /// not. A secret: never logged, and in no answer.
+    pub phone_confirm_access_token: String,
+    /// The provider's id of the operator's number, which the answer is sent from. Empty: the one
+    /// its webhook calls name.
+    pub phone_confirm_number_id: String,
+    /// Where the provider takes messages to send, without a slash at the end.
+    pub phone_confirm_api_url: String,
 
     /// Firebase service account JSON used for push notifications; empty disables push.
     pub fcm_credentials_file: String,
@@ -222,6 +230,9 @@ impl Default for Config {
             phone_confirm_number: String::new(),
             phone_confirm_verify_token: String::new(),
             phone_confirm_app_secret: String::new(),
+            phone_confirm_access_token: String::new(),
+            phone_confirm_number_id: String::new(),
+            phone_confirm_api_url: "https://graph.facebook.com/v27.0".into(),
             fcm_credentials_file: String::new(),
             push_gateway_url: String::new(),
             push_gateway_key: String::new(),
@@ -420,6 +431,9 @@ impl Config {
         string!("CHATAPP_PHONE_CONFIRM_NUMBER", c.phone_confirm_number);
         string!("CHATAPP_PHONE_CONFIRM_VERIFY_TOKEN", c.phone_confirm_verify_token);
         string!("CHATAPP_PHONE_CONFIRM_APP_SECRET", c.phone_confirm_app_secret);
+        string!("CHATAPP_PHONE_CONFIRM_ACCESS_TOKEN", c.phone_confirm_access_token);
+        string!("CHATAPP_PHONE_CONFIRM_NUMBER_ID", c.phone_confirm_number_id);
+        string!("CHATAPP_PHONE_CONFIRM_API_URL", c.phone_confirm_api_url);
         string!("CHATAPP_FCM_CREDENTIALS_FILE", c.fcm_credentials_file);
         string!("CHATAPP_PUSH_GATEWAY_URL", c.push_gateway_url);
         string!("CHATAPP_PUSH_GATEWAY_KEY", c.push_gateway_key);
@@ -562,6 +576,17 @@ impl Config {
         if !c.phone_confirm_number.is_empty() && !crate::validate::valid_phone(&c.phone_confirm_number) {
             errs.push("CHATAPP_PHONE_CONFIRM_NUMBER: must be in E.164 format (+15550000000)".into());
         }
+        if !c.phone_confirm_access_token.bytes().all(|b| b.is_ascii_graphic()) {
+            errs.push("CHATAPP_PHONE_CONFIRM_ACCESS_TOKEN: not a token".into());
+        }
+        if !c.phone_confirm_number_id.bytes().all(|b| b.is_ascii_digit()) {
+            errs.push("CHATAPP_PHONE_CONFIRM_NUMBER_ID: must be the provider's id of the number (digits), not the number".into());
+        }
+        // The access token goes there: https, or this machine (tests).
+        if !valid_sfu_url(&c.phone_confirm_api_url) {
+            errs.push("CHATAPP_PHONE_CONFIRM_API_URL: must be an https:// URL".into());
+        }
+        c.phone_confirm_api_url.truncate(c.phone_confirm_api_url.trim_end_matches('/').len());
         // The number is not required here: an admin can set it at runtime.
         if c.phone_confirm_enabled && !c.phone_confirm_secrets() {
             errs.push("CHATAPP_PHONE_CONFIRM_ENABLED requires CHATAPP_PHONE_CONFIRM_VERIFY_TOKEN and CHATAPP_PHONE_CONFIRM_APP_SECRET".into());
@@ -725,6 +750,16 @@ mod tests {
         assert!(with(&[&[on], &rest[..]].concat()).unwrap().phone_confirm_secrets(), "the number can come from an admin");
         assert_eq!(with(&[&[on, ("CHATAPP_PHONE_CONFIRM_NUMBER", "+15550000000")], &rest[..]].concat()).unwrap().phone_confirm_number, "+15550000000");
         assert!(with(&[&[("CHATAPP_PHONE_CONFIRM_NUMBER", "0755")], &rest[..]].concat()).is_err());
+
+        // The reply: off without a token, and the token goes over https only.
+        assert_eq!((c.phone_confirm_access_token.as_str(), c.phone_confirm_api_url.as_str()), ("", "https://graph.facebook.com/v27.0"));
+        let reply = |name: &'static str, v: &'static str| with(&[(name, v)]);
+        assert_eq!(reply("CHATAPP_PHONE_CONFIRM_API_URL", "http://127.0.0.1:9/v1/").unwrap().phone_confirm_api_url, "http://127.0.0.1:9/v1");
+        assert!(reply("CHATAPP_PHONE_CONFIRM_API_URL", "http://example.org").is_err());
+        assert!(reply("CHATAPP_PHONE_CONFIRM_NUMBER_ID", "1234567890").is_ok());
+        assert!(reply("CHATAPP_PHONE_CONFIRM_NUMBER_ID", "1/x").is_err());
+        let e = reply("CHATAPP_PHONE_CONFIRM_ACCESS_TOKEN", "tok-3f9a x").unwrap_err();
+        assert!(e.contains("ACCESS_TOKEN") && !e.contains("tok-3f9a"), "{e}");
     }
 
     #[test]

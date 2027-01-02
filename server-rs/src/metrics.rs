@@ -161,7 +161,8 @@ pub const CALLS_STARTED: &str = "calls_started";
 /// Accounts that connected at least once that day.
 pub const ACTIVE_ACCOUNTS: &str = "active_accounts";
 /// Call sessions: an account starting or accepting a call, or joining a group call (it asks
-/// for the call servers then, `GET /v1/calls/ice`).
+/// for the call servers then, `GET /v1/calls/ice`, or says so with `POST /v1/calls/session` when
+/// it already has them).
 pub const CALL_SESSIONS: &str = "call_sessions";
 /// Distinct accounts with a call session that day. Which accounts is never written anywhere.
 pub const CALL_ACCOUNTS: &str = "call_accounts";
